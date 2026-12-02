@@ -859,7 +859,9 @@ def test_a_long_answer_landed_by_sha_is_verified_and_nudged(deployment):
     body = order.read_text()
     if not body.endswith("\n"):
         body += "\n"
-    long_answer = "".join(f"- line {i} of a long answer, written out in full\n" for i in range(4000))
+    long_answer = "".join(
+        f"- line {i} of a long answer, written out in full\n" for i in range(4000)
+    )
     order.write_text(body + "\n## Answers\n" + long_answer)
     git(ops, "add", ORDER)
     git(ops, "commit", "--quiet", "-m", "answer: a long one")
