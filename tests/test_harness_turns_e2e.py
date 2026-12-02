@@ -844,6 +844,34 @@ def test_resume_only_appends_no_answer_and_asks_for_no_unblock(deployment):
     )
 
 
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is the transport under test")
+def test_a_long_answer_landed_by_sha_is_verified_and_nudged(deployment):
+    # The --sha check cuts the order at its '## Answers' heading. Cut with `printf | head`,
+    # an order longer than what `head` keeps killed the writer with SIGPIPE, and under
+    # pipefail the script exited 141 having printed nothing, recorded nothing and nudged
+    # nobody. A 16-line answer to a 13 KB order did it on 2026-12-02. Made large here so the
+    # writer is still writing when `head` stops reading, on any pipe buffer size.
+    block_the_worker(deployment)
+    ops = deployment["ops_ws"]
+    received = fake_harness_window(deployment, deployment["tmux_session"])
+
+    order = ops / ORDER
+    body = order.read_text()
+    if not body.endswith("\n"):
+        body += "\n"
+    long_answer = "".join(f"- line {i} of a long answer, written out in full\n" for i in range(4000))
+    order.write_text(body + "\n## Answers\n" + long_answer)
+    git(ops, "add", ORDER)
+    git(ops, "commit", "--quiet", "-m", "answer: a long one")
+    git(ops, "push", "--quiet", "origin", "HEAD:main")
+    sha = git(ops, "rev-parse", "HEAD").stdout.strip()
+
+    proc = run_answer(deployment, "--sha", sha)
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout}{proc.stderr}"
+    assert f"verified {sha}" in proc.stdout
+    assert f"an answer landed in commit {sha}" in received.read_text()
+
+
 def test_resume_only_without_a_reason_refuses(deployment):
     block_the_worker(deployment)
     proc = run_answer(deployment, "--resume-only")
