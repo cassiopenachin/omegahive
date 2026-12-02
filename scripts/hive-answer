@@ -146,16 +146,21 @@ elif [ -n "$SHA" ]; then
   # grep exits 1 on "no match", which is a legitimate outcome here (an OLD file
   # with no heading yet is exactly the common case) — `|| true` keeps that from
   # tripping `set -e` before the deliberate checks below get to see it.
-  NEW_HEAD_LINE=$( { printf '%s\n' "$NEW" | grep -n -m1 -x '## Answers' | cut -d: -f1; } || true )
+  #
+  # Every reader here takes the text as a here-string, never from `printf | ...`. `head` and
+  # `grep -m1` stop reading early, and a writer still writing into the closed pipe dies of
+  # SIGPIPE; under pipefail that exits the whole script 141, printing nothing and nudging
+  # nobody. A 16-line answer to a 13 KB order did exactly that (2026-12-02).
+  NEW_HEAD_LINE=$( { grep -n -m1 -x '## Answers' <<<"$NEW" | cut -d: -f1; } || true )
   [ -n "$NEW_HEAD_LINE" ] \
     || die "commit $SHA's version of $REL has no '## Answers' heading; --sha needs the answer appended below that heading"
-  OLD_HEAD_LINE=$( { printf '%s\n' "$OLD" | grep -n -m1 -x '## Answers' | cut -d: -f1; } || true )
+  OLD_HEAD_LINE=$( { grep -n -m1 -x '## Answers' <<<"$OLD" | cut -d: -f1; } || true )
   if [ -n "$OLD_HEAD_LINE" ]; then
-    OLD_PREFIX=$(printf '%s\n' "$OLD" | head -n "$((OLD_HEAD_LINE - 1))")
+    OLD_PREFIX=$(head -n "$((OLD_HEAD_LINE - 1))" <<<"$OLD")
   else
     OLD_PREFIX="$OLD"
   fi
-  NEW_PREFIX=$(printf '%s\n' "$NEW" | head -n "$((NEW_HEAD_LINE - 1))")
+  NEW_PREFIX=$(head -n "$((NEW_HEAD_LINE - 1))" <<<"$NEW")
   [ "$OLD_PREFIX" = "$NEW_PREFIX" ] \
     || die "commit $SHA edits $REL above the '## Answers' heading; --sha only accepts appends below it"
 
