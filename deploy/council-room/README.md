@@ -55,6 +55,8 @@ The gateway listens on loopback port 18795, using token auth with Tailscale off.
 8. **Unit:** `install -m 0644 systemd/omegahive-council.service ~/.config/systemd/user/`, then `systemctl --user daemon-reload`.
 9. Check with `$R/bin/openclaw-room config validate`.
 
+Never run `openclaw setup` or `onboard` on the room: first setup creates an enabled "Proactive check" automation that runs a seat every 30 minutes, which is unattended inference. With the room running, `$R/bin/openclaw-room automations list --all` must show no enabled job.
+
 ## Credentials (Cassio, in their own terminal)
 
 Tokens never pass through Slack, chat, a command line, the environment or a report.
@@ -201,6 +203,7 @@ An upgrade migrates the room's databases forward, and an older OpenClaw cannot r
    - Doctor migrates the databases and keeps its own `*.pre-startup-migration-*.bak` copies beside them.
    - A run can stop at one step, such as a plugin that has not converged; the next run picks up from there.
 7. **Validate** the config again, then start the room. In the journal, both Slack accounts must reach `socket mode connected`.
+   Doctor converts each agent's former heartbeat into an automation job and keeps its state. On this room the heartbeats were off, so `automations list --all` must show `Heartbeat (astra)` and `Heartbeat (fable)` as disabled.
 8. **Smoke test each seat** outside Slack: `$R/bin/openclaw-room agent --agent <seat> --session-key agent:<seat>:upgrade-probe-<n> --json --message '...'`.
    - Without `--deliver`, nothing is posted to Slack.
    - For Fable, also run a turn that spawns an isolated sub-agent, and check that the child reports `claude-opus-5-5`.
