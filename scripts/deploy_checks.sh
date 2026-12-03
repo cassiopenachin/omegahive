@@ -66,6 +66,10 @@ export OMEGAHIVE_RUN_ID="$RUN"
 PASS=0; FAIL=0
 ok()  { echo "[PASS] $1"; PASS=$((PASS+1)); }
 bad() { echo "[FAIL] $1"; FAIL=$((FAIL+1)); }
+# Keyring recovery text and the sbx-daemon age hint (check 9). The small file, not
+# hive-common.sh, which would also load the deployment policy.
+# shellcheck source=scripts/sbx-keyring.sh
+source scripts/sbx-keyring.sh
 
 # --- this run's own spine ---------------------------------------------------
 # `scratch_db.py new` creates the database and prints "<name> <DSN>" — both, so nothing here
@@ -372,14 +376,15 @@ elif command -v pgrep >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
   bad "9. sandbox runtime: 'sbx ls' answers, but the login keyring is resident and LOCKED.
        'sbx create' will fail at Docker Hub registry auth, so every sandboxed route is
        unlaunchable while this holds.
-$(source scripts/hive-common.sh && sbx_keyring_fix_text)"
-# The keyring is fine but sbx-daemon predates it: the daemon kept the file credential store
-# it chose at start, the CLI saves to the keyring, and 'sbx create' gets a 401 (2026-12-02).
-elif (source scripts/hive-common.sh && sbx_daemon_predates_keyring); then
-  bad "9. sandbox runtime: sbx-daemon started before the login keyring now resident, so it
-       may still use the file credential store while the sbx CLI uses the keyring, and
-       'sbx create' fails with a 401. Restart it when 'sbx ls' shows no sandbox you need:
-         systemctl --user restart sbx-daemon"
+$(sbx_keyring_fix_text)"
+# The keyring is fine but sbx-daemon predates it: the daemon may keep the file credential
+# store it chose at start while the CLI saves to the keyring, and 'sbx create' then gets a
+# 401 (2026-12-02). A hint, not proof (see sbx-keyring.sh), so WARN rather than FAIL.
+elif sbx_daemon_predates_keyring; then
+  echo "[WARN] 9. sandbox runtime: sbx answers, but sbx-daemon started before the login keyring
+       now resident, so it may still use the credential store it chose before that keyring
+       existed. If 'sbx create' fails with a 401:
+$(sbx_daemon_restart_text)"
 else
   ok "9. sandbox runtime: sbx answers, is authenticated, and no locked keyring shadows it"
 fi

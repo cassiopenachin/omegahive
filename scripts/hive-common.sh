@@ -2704,44 +2704,7 @@ prune_trust_stores() {
   trust_dir_codex ""
 }
 
-# --- the login keyring and sbx-daemon ---------------------------------------------------
-#
-# sbx keeps its Docker Hub credential in the Secret Service when one is resident, and in a
-# file otherwise, and sbx-daemon makes that choice once, when it starts. A daemon that
-# started with no keyring resident therefore keeps using the file after a keyring appears,
-# while the CLI (`sbx login`) saves to the keyring: every `sbx create` then gets a 401 from
-# the daemon (2026-12-02). Restarting sbx-daemon makes both sides read the same store.
 
-# Succeeds when sbx-daemon is running and started before the resident login keyring
-# daemon, i.e. it may still hold the store it chose before the keyring existed. Any probe
-# that cannot answer means "not stale": this is a refusal path, so unknown is not guilty.
-sbx_daemon_predates_keyring() {
-  command -v pgrep >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 || return 1
-  local kpid spid kage sage
-  kpid=$(pgrep -n -u "$(id -un)" -f gnome-keyring-daemon 2>/dev/null) || return 1
-  spid=$(systemctl --user show -p MainPID --value sbx-daemon 2>/dev/null) || return 1
-  [ -n "$spid" ] && [ "$spid" != 0 ] || return 1
-  kage=$(ps -o etimes= -p "$kpid" 2>/dev/null | tr -d ' ') || return 1
-  sage=$(ps -o etimes= -p "$spid" 2>/dev/null | tr -d ' ') || return 1
-  [[ "$kage" =~ ^[0-9]+$ && "$sage" =~ ^[0-9]+$ ]] || return 1
-  [ "$sage" -gt "$kage" ]
-}
-
-# The one authoritative recovery for a locked login keyring, for hive-launch and
-# deploy_checks.sh alike.
-sbx_keyring_fix_text() {
-  cat <<'FIX'
-  1. Stop the locked daemon. A locked keyring holds nothing in memory, and the keyring
-     file on disk is untouched:
-       pkill -u "$USER" -f gnome-keyring-daemon
-  2. Start an unlocked one, typing the login password at the silent prompt:
-       read -rs P && printf %s "$P" | gnome-keyring-daemon --unlock --daemonize --components=secrets; unset P
-     '--unlock' alone leaves the locked daemon in charge of the bus, and '--replace'
-     needs GNOME_KEYRING_CONTROL, which an SSH shell does not have.
-  3. Restart sbx's daemon, so it reads the same credential store as the sbx CLI:
-       systemctl --user restart sbx-daemon
-     Do it when 'sbx ls' shows no sandbox you need running.
-  It stays unlocked until the next reboot. gh, Chrome and sbx keep secrets in this
-  keyring, so unlock it rather than leaving it stopped.
-FIX
-}
+# The login keyring and sbx-daemon helpers live beside this file; see sbx-keyring.sh.
+# shellcheck source=scripts/sbx-keyring.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sbx-keyring.sh"

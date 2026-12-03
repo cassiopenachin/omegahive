@@ -65,13 +65,14 @@ pgrep -a gnome-keyring    # resident? then sbx will prefer it over the file
 Over SSH, unlocking means replacing the locked daemon rather than asking it. `--unlock`
 alone leaves the locked daemon in charge of the bus, and `--replace` needs
 `GNOME_KEYRING_CONTROL`, which an SSH shell lacks. `sbx_keyring_fix_text` in
-`scripts/hive-common.sh` prints the procedure, and both `hive-launch` and
+`scripts/sbx-keyring.sh` prints the procedure, and both `hive-launch` and
 `deploy_checks.sh` check 9 show it when they find the keyring locked.
 
 **sbx-daemon picks its store when it starts.** A daemon that started before the keyring
 existed keeps the file store, while the CLI saves to the keyring, and every `sbx create`
 then gets a 401 from the daemon. After any change of store, restart it with
-`systemctl --user restart sbx-daemon`. `hive-launch` refuses a sandboxed launch, and check
-9 fails, when sbx-daemon is older than the resident keyring daemon.
+`systemctl --user restart sbx-daemon`. `hive-launch` and check 9 warn when sbx-daemon is
+older than the process serving the keyring. They only warn, because a keyring restarted
+while sbx-daemon already used it looks the same.
 
 Record the choice in this host's row in `docs/deployments/`.
