@@ -61,6 +61,8 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # shellcheck source=scripts/hive-common.sh
 source "$SCRIPT_DIR/hive-common.sh"
+# shellcheck source=scripts/sbx-keyring.sh
+source "$SCRIPT_DIR/sbx-keyring.sh"
 
 usage() {
   cat >&2 <<'USAGE'

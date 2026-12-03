@@ -2703,8 +2703,3 @@ prune_trust_stores() {
   trust_dir_claude ""
   trust_dir_codex ""
 }
-
-
-# The login keyring and sbx-daemon helpers live beside this file; see sbx-keyring.sh.
-# shellcheck source=scripts/sbx-keyring.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sbx-keyring.sh"

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # The login keyring and sbx-daemon: recovery text and one diagnostic, sourced by
-# hive-common.sh (so hive-launch has them) and by deploy_checks.sh directly. Kept apart from
-# hive-common.sh because sourcing that also loads the deployment policy.
+# hive-launch and deploy_checks.sh. Kept apart from hive-common.sh because sourcing that also
+# loads the deployment policy, and because only these two callers need it.
 #
 # sbx keeps its Docker Hub credential in the Secret Service when a keyring is resident, and
 # in a file otherwise. sbx-daemon makes that choice when it starts. A daemon started with no
