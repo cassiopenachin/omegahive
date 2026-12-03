@@ -371,10 +371,15 @@ elif command -v pgrep >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
               org.freedesktop.Secret.Collection Locked 2>/dev/null)" = "b true" ]; then
   bad "9. sandbox runtime: 'sbx ls' answers, but the login keyring is resident and LOCKED.
        'sbx create' will fail at Docker Hub registry auth, so every sandboxed route is
-       unlaunchable while this holds. Unlock it (it stays unlocked until the next reboot):
-         gnome-keyring-daemon --unlock --daemonize --components=secrets
-       or stop it, so sbx falls back to its own file credential:
-         pkill -f '[g]nome-keyring-daemon'"
+       unlaunchable while this holds.
+$(source scripts/hive-common.sh && sbx_keyring_fix_text)"
+# The keyring is fine but sbx-daemon predates it: the daemon kept the file credential store
+# it chose at start, the CLI saves to the keyring, and 'sbx create' gets a 401 (2026-12-02).
+elif (source scripts/hive-common.sh && sbx_daemon_predates_keyring); then
+  bad "9. sandbox runtime: sbx-daemon started before the login keyring now resident, so it
+       may still use the file credential store while the sbx CLI uses the keyring, and
+       'sbx create' fails with a 401. Restart it when 'sbx ls' shows no sandbox you need:
+         systemctl --user restart sbx-daemon"
 else
   ok "9. sandbox runtime: sbx answers, is authenticated, and no locked keyring shadows it"
 fi
