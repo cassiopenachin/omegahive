@@ -3,7 +3,13 @@
 The council room is an OpenClaw gateway that puts council seats into Slack threads. It has two seats, from two vendors:
 
 - **Astra:** `openai/gpt-6-astra` at high thinking, on OpenClaw's native Codex runtime, signed in with a ChatGPT subscription.
-- **Fable:** `anthropic/claude-fable-5-2` at high thinking, on OpenClaw's Anthropic provider, with a Claude subscription setup token.
+- **Fable:** `anthropic/claude-fable-5-2` at medium thinking, on OpenClaw's Anthropic provider, with a Claude subscription setup token. Its sub-agents run on `anthropic/claude-opus-5-5`.
+
+Fable's token settings in `openclaw.json`:
+
+- **`params.cacheRetention: "long"`:** a one-hour prompt cache. With the default five-minute cache, every reply after a longer gap rewrites the whole thread into the cache.
+- **`models.providers.anthropic` `contextTokens: 400000`:** caps Fable's effective context. The built-in runtime otherwise compacts only near the 1M-token window, so a long thread grows until then.
+- **`agents.defaults.contextPruning` (`cache-ttl`, `1h`):** trims old tool results once the cache has expired. OpenClaw accepts this key only under `agents.defaults`.
 
 Each seat has its own Slack app and its own auth profile. Both work in one shared clone of the hive workspace, which Cassio also edits from the laptop. The room is separate from hive core: it has no spine authority, no hive writer credentials and no task wrappers. It does not touch the notifier, the old gateway or the workers.
 
@@ -15,12 +21,12 @@ Everything here runs as Cassio's user. The configured boundary is the room's own
 |---|---|---|
 | `~/.local/share/omegahive/council-room/` (`$R`) | 0700 | runtime root; the unit's working directory |
 | `$R/runtime/node` → `node-v24.22.2` | | room-local Node (OpenClaw needs ≥24.16; the system Node is not used) |
-| `$R/runtime/openclaw/` | | npm prefix holding `openclaw@2026.11.3`, exact `package-lock.json` |
+| `$R/runtime/openclaw/` | | npm prefix holding `openclaw@2026.11.10`, exact `package-lock.json` |
 | `$R/state/` | 0700 | `OPENCLAW_STATE_DIR`: sessions, plugin installs, one auth store per seat (`agents/<seat>/agent/openclaw-agent.sqlite`) |
 | `$R/state/agents/<seat>/workspace/` | | the seat's long-term memory (`MEMORY.md`, `memory/*.md`); not the record, and not backed up |
 | `$R/bin/openclaw-room` | 0755 | CLI wrapper: `env -i` with only the room's variables, so no API key from the caller's shell reaches OpenClaw |
 | `$R/bin/set-slack-tokens` | 0755 | stores one seat's Slack tokens from hidden prompts (`set-slack-tokens [astra\|fable]`) |
-| `~/.config/omegahive/council-room/openclaw.json` | 0600 | `OPENCLAW_CONFIG_PATH` (repo copy: `openclaw.json`; OpenClaw adds a `meta` block) |
+| `~/.config/omegahive/council-room/openclaw.json` | 0600 | `OPENCLAW_CONFIG_PATH` (repo copy: `openclaw.json`; OpenClaw adds `meta` and `wizard` blocks) |
 | `~/.config/omegahive/council-room/secrets.json` | 0600, 1 link | file SecretRef provider `room`: `/gateway/token`; Astra's `/slack/botToken`, `/slack/appToken`; Fable's `/slack/fable/botToken`, `/slack/fable/appToken` |
 | `~/.config/systemd/user/omegahive-council.service` | | the gateway unit (repo: `systemd/omegahive-council.service`) |
 | `~/workspaces/hive-council` | | the shared council clone of `~/repos/hive-workspace.git`; both seats' working directory |
@@ -35,11 +41,13 @@ The gateway listens on loopback port 18795, using token auth with Tailscale off.
    - Check it with `sha256sum -c --ignore-missing`.
    - Unpack into `$R/runtime/` and `ln -s node-v24.22.2-linux-x64 $R/runtime/node`.
 3. **Wrappers:** `install -m 0755 bin/openclaw-room bin/set-slack-tokens $R/bin/`.
-4. **OpenClaw:** run `npm install --prefix $R/runtime/openclaw openclaw@2026.11.3` with the room's Node first on `PATH` and with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `CODEX_API_KEY` unset.
+4. **OpenClaw:** with the room's Node first on `PATH` and with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `CODEX_API_KEY` unset:
+   - Run `npm install --prefix $R/runtime/openclaw --save-exact openclaw@2026.11.10`.
+   - npm skips package install scripts, so run OpenClaw's own cleanup step by hand: `node scripts/postinstall-bundled-plugins.mjs` from `$R/runtime/openclaw/node_modules/openclaw`. It prints nothing on success.
 5. **Config and secrets:**
    - `install -m 0600 openclaw.json ~/.config/omegahive/council-room/`.
    - Create `secrets.json` (0600) as `{"gateway":{"token":"<64 hex from openssl rand -hex 32>"},"slack":{"botToken":"","appToken":"","fable":{"botToken":"","appToken":""}}}`. The empty Slack fields are placeholders for `set-slack-tokens` (Credentials); the config refers to all four. The file provider refuses a group- or world-readable file, and one with more than one hard link.
-6. **Plugins:** `$R/bin/openclaw-room plugins install @openclaw/slack@2026.11.3 --pin`, then the same for `@openclaw/codex@2026.11.3`. Install records are kept in the state database, not in the config. The Anthropic provider is bundled with OpenClaw; the config enables it.
+6. **Plugins:** `$R/bin/openclaw-room plugins install npm:@openclaw/slack@2026.11.10 --pin`, then the same for `npm:@openclaw/codex@2026.11.10`. The `npm:` prefix is required: a bare name installs from ClawHub, and `--pin` works only for npm installs. Install records are kept in the state database, not in the config. The Anthropic provider is bundled with OpenClaw; the config enables it.
 7. **Clone:**
    - `git clone ~/repos/hive-workspace.git ~/workspaces/hive-council`.
    - Add `._*` and `.DS_Store` to the clone's `.git/info/exclude`. A save from the laptop mount writes macOS metadata files next to the edited file, and those must never be committed.
@@ -177,6 +185,28 @@ A project channel is named after its directory: `#<name>` is about `projects/<na
 3. Under each account's `channels`, copy an existing entry in which that seat has the same role, author or reviewer, to the new ID. Do this in both `openclaw.json` (repo) and `~/.config/omegahive/council-room/openclaw.json`. Write the installed copy through a new 0600 file and `mv`, and keep OpenClaw's `meta` block.
 4. Add the channel to the roles table above and in both seat briefs.
 5. Run `$R/bin/openclaw-room config validate`, then `systemctl --user restart omegahive-council.service`. Commit the repo copy.
+
+## Upgrade OpenClaw
+
+An upgrade migrates the room's databases forward, and an older OpenClaw cannot read them afterwards. The copies in step 2 are the only way back.
+
+1. **Wait for both seats to go idle,** then stop the room: `systemctl --user stop omegahive-council.service`.
+2. **Back up** `$R/state`, `$R/runtime/openclaw` and `~/.config/omegahive/council-room` with `cp -a` into one dated 0700 directory beside `$R`.
+3. **Install** the new version as in Install step 4, including the cleanup script.
+4. **Fix the config:**
+   - Run `$R/bin/openclaw-room config validate` and fix each key it rejects. Read the release's migration notes first (`docs/gateway/doctor/config-migrations.md` in the package): some keys are converted by Doctor, not deleted.
+   - Plugin commands refuse to run until the config validates.
+5. **Update plugins:** `$R/bin/openclaw-room plugins update slack`, then `codex`. `plugins list` must show both at the OpenClaw version.
+6. **Run Doctor:** `$R/bin/openclaw-room doctor --fix --non-interactive`. Repeat until it ends with `Doctor complete`.
+   - Doctor migrates the databases and keeps its own `*.pre-startup-migration-*.bak` copies beside them.
+   - A run can stop at one step, such as a plugin that has not converged; the next run picks up from there.
+7. **Validate** the config again, then start the room. In the journal, both Slack accounts must reach `socket mode connected`.
+8. **Smoke test each seat** outside Slack: `$R/bin/openclaw-room agent --agent <seat> --session-key agent:<seat>:upgrade-probe-<n> --json --message '...'`.
+   - Without `--deliver`, nothing is posted to Slack.
+   - For Fable, also run a turn that spawns an isolated sub-agent, and check that the child reports `claude-opus-5-5`.
+9. **Update the repo:** the pinned version in this README and the repo copy of `openclaw.json`. Apply every key Doctor removed or added, except its `meta` and `wizard` bookkeeping.
+
+If any step fails: stop the room, restore the three directories from step 2, and start it again.
 
 ## Roll back
 
