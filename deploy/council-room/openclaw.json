@@ -33,7 +33,10 @@
     "allow": [
       "slack",
       "codex",
-      "anthropic"
+      "anthropic",
+      "skill-workshop",
+      "openai",
+      "memory-core"
     ],
     "entries": {
       "slack": {
@@ -64,19 +67,24 @@
       },
       "anthropic": {
         "enabled": true
+      },
+      "openai": {
+        "enabled": true
       }
     }
   },
   "agents": {
     "ownership": "explicit",
     "defaults": {
-      "heartbeat": {
-        "every": "0m"
-      },
       "skipBootstrap": true,
       "models": {
         "openai/gpt-6-astra": {},
-        "anthropic/claude-fable-5-2": {}
+        "anthropic/claude-fable-5-2": {},
+        "anthropic/claude-opus-5-5": {}
+      },
+      "contextPruning": {
+        "mode": "cache-ttl",
+        "ttl": "1h"
       }
     },
     "entries": {
@@ -112,7 +120,7 @@
           "primary": "anthropic/claude-fable-5-2",
           "fallbacks": []
         },
-        "thinkingDefault": "high",
+        "thinkingDefault": "medium",
         "utilityModel": "",
         "tools": {
           "deny": [
@@ -120,6 +128,12 @@
             "gateway",
             "nodes"
           ]
+        },
+        "params": {
+          "cacheRetention": "long"
+        },
+        "subagents": {
+          "model": "anthropic/claude-opus-5-5"
         }
       }
     }
@@ -299,6 +313,35 @@
       "anthropic:fable": {
         "provider": "anthropic",
         "mode": "token"
+      }
+    }
+  },
+  "models": {
+    "providers": {
+      "anthropic": {
+        "models": [
+          {
+            "id": "claude-fable-5-2",
+            "name": "Claude Fable 5.2",
+            "contextTokens": 400000
+          }
+        ]
+      }
+    }
+  },
+  "skills": {
+    "entries": {
+      "coding-agent": {
+        "enabled": false
+      },
+      "openai-whisper-api": {
+        "enabled": false
+      },
+      "sherpa-onnx-tts": {
+        "enabled": false
+      },
+      "trello": {
+        "enabled": false
       }
     }
   }
