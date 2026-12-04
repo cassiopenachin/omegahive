@@ -297,6 +297,8 @@ Your emit command:            $WORKER_EMIT --type <t> --task <task> --payload <j
 Your workspace sync command:  $WORKER_BRIDGE sync workspace
 Your publication commands:    $WORKER_BRIDGE publish workspace   (your report/question commits)
                               $WORKER_BRIDGE publish code        (branch $CODE_BRANCH, opens/updates its PR)
+Run $WORKER_BRIDGE and $WORKER_EMIT each as a command on its own, never chained with others:
+a sandboxed harness exempts them only then, and otherwise the hub refuses your publication.
 First: $WORKER_BRIDGE sync workspace
 Your order: $REL in your workspace clone.
 Protocol: read projects/omegahive/WORKER.md there first and follow it exactly.

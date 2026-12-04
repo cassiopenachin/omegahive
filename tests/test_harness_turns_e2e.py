@@ -1438,6 +1438,11 @@ def test_the_launch_kickoff_issues_only_stable_relative_worker_commands(deployme
     # The protocol explanation further down names the emit command a second time; it must
     # carry the same token, not the absolute file.
     assert f"run '{RELATIVE_EMIT} ...'" in prompt
+    # A sandboxed harness exempts these wrappers only when one is the whole command line
+    # (Codex's prefix rule): chained after a command no rule allows, a publication runs
+    # inside the sandbox and the hub refuses the write. The worker has to be told.
+    assert (f"Run {RELATIVE_BRIDGE} and {RELATIVE_EMIT} each as a command on its own, "
+            "never chained with others") in " ".join(prompt.split())
 
     no_absolute_worker_command(prompt, launched["task_root"])
     # The header is still informative: a worker is told where it lives, just not asked to
