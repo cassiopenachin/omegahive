@@ -61,6 +61,8 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # shellcheck source=scripts/hive-common.sh
 source "$SCRIPT_DIR/hive-common.sh"
+# shellcheck source=scripts/sbx-keyring.sh
+source "$SCRIPT_DIR/sbx-keyring.sh"
 
 usage() {
   cat >&2 <<'USAGE'
@@ -664,19 +666,23 @@ require_sandbox_keyring() {
   locked=$(timeout "${HIVE_KEYRING_PROBE_TIMEOUT:-10}" busctl --user get-property \
     org.freedesktop.secrets /org/freedesktop/secrets/collection/login \
     org.freedesktop.Secret.Collection Locked 2>/dev/null) || return 0
-  [ "$locked" = "b true" ] || return 0
-
-  die "route '$ROUTE_NAME' builds a sandbox, and this host's login keyring is resident and LOCKED.
+  if [ "$locked" = "b true" ]; then
+    die "route '$ROUTE_NAME' builds a sandbox, and this host's login keyring is resident and LOCKED.
   sbx prefers a keychain when it detects one, so it will ask that keyring for a Docker Hub
   token, and a locked keyring answers with a prompt nothing here can dismiss. The launch
   would die at 'sbx create', after the clones were made.
 
-  Either unlock it (it stays unlocked until the next reboot):
-    gnome-keyring-daemon --unlock --daemonize --components=secrets
-  or stop it, so sbx falls back to its own file credential:
-    pkill -f gnome-keyring-daemon
+$(sbx_keyring_fix_text)
 
   Set HIVE_SKIP_KEYRING_CHECK=1 to launch anyway. Nothing was created, cloned or emitted."
+  fi
+
+  # A hint, not proof (see sbx-keyring.sh), so it warns and the launch goes on.
+  sbx_daemon_predates_keyring || return 0
+  echo "  sandbox: WARNING sbx-daemon started before the login keyring now resident, so it may
+  still use the credential store it chose before that keyring existed. If 'sbx create'
+  fails with a 401 below:
+$(sbx_daemon_restart_text)" >&2
 }
 
 require_agy_login() {

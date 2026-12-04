@@ -1692,3 +1692,113 @@ def test_the_spine_tunnel_command_returns_at_once_and_leaves_the_forwarder_runni
         assert started.exists(), "the forwarder was never started"
     finally:
         os.killpg(proc.pid, signal.SIGKILL)
+
+
+
+# --- the login keyring and sbx-daemon --------------------------------------------------
+
+KEYRING = REPO / "scripts" / "sbx-keyring.sh"
+
+
+def _stub(bindir: Path, name: str, body: str) -> None:
+    p = bindir / name
+    p.write_text("#!/usr/bin/env bash\n" + body + "\n")
+    p.chmod(0o755)
+
+
+def _daemon_order(tmp_path: Path, *, keyring_pid: str | None, sbx_pid: str,
+                  keyring_age: int, sbx_age: int) -> int:
+    """Run sbx_daemon_predates_keyring against stubbed tools; return its exit status.
+
+    busctl answers GetConnectionUnixProcessID with the secrets owner's pid (or fails: no
+    owner), systemctl gives sbx-daemon's MainPID, and ps gives each pid's age in seconds.
+    """
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _stub(bindir, "busctl", (
+        'case "$*" in *"GetConnectionUnixProcessID s org.freedesktop.secrets"*) ;; '
+        '*) exit 2;; esac\n'
+        + (f'echo "u {keyring_pid}"' if keyring_pid else
+           'echo "Call failed: The connection does not exist" >&2; exit 1')
+    ))
+    _stub(bindir, "systemctl", f"echo {sbx_pid}")
+    _stub(bindir, "ps", (
+        'pid="${@: -1}"\n'
+        f'case "$pid" in {keyring_pid or "none"}) echo "  {keyring_age}";; '
+        f'{sbx_pid}) echo " {sbx_age}";; *) exit 1;; esac'
+    ))
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    return subprocess.run(["bash", "-c", f'source "{KEYRING}"; sbx_daemon_predates_keyring'],
+                          env=env, cwd=REPO, timeout=30, capture_output=True,
+                          text=True).returncode
+
+
+def test_an_sbx_daemon_older_than_the_keyring_daemon_is_stale(tmp_path):
+    """2026-12-02: sbx-daemon had started (Nov 13) with no keyring resident, so it kept its
+    Docker Hub credential in a file; a keyring started later, `sbx login` saved the new
+    credential there, and every `sbx create` then got a 401 from the daemon. Restarting
+    sbx-daemon fixed it, because the daemon chooses its store when it starts."""
+    assert _daemon_order(tmp_path, keyring_pid="300", sbx_pid="200",
+                         keyring_age=100, sbx_age=5000) == 0
+
+
+def test_an_sbx_daemon_started_after_the_keyring_daemon_is_not_stale(tmp_path):
+    assert _daemon_order(tmp_path, keyring_pid="300", sbx_pid="200",
+                         keyring_age=5000, sbx_age=100) == 1
+
+
+def test_a_keyring_activated_by_sbx_daemon_itself_is_not_stale(tmp_path):
+    # sbx-daemon's own first secret request activates the keyring a moment after it starts.
+    assert _daemon_order(tmp_path, keyring_pid="300", sbx_pid="200",
+                         keyring_age=100, sbx_age=101) == 1
+
+
+def test_no_secrets_owner_means_no_staleness(tmp_path):
+    # With no keyring the CLI uses the file credential too, so both sides agree.
+    assert _daemon_order(tmp_path, keyring_pid=None, sbx_pid="200",
+                         keyring_age=0, sbx_age=5000) == 1
+
+
+def test_a_stopped_sbx_daemon_is_not_reported_stale(tmp_path):
+    # systemd reports MainPID 0 for a stopped unit; the next start reads the store afresh.
+    assert _daemon_order(tmp_path, keyring_pid="300", sbx_pid="0",
+                         keyring_age=100, sbx_age=5000) == 1
+
+
+def test_the_keyring_fix_text_takes_over_from_a_locked_daemon():
+    """`gnome-keyring-daemon --unlock --daemonize` alone starts nothing useful while a locked
+    daemon holds the bus name, and `--replace` needs GNOME_KEYRING_CONTROL, which an SSH
+    shell lacks. The password is read first and the stop and start share one line, so no
+    secret request can activate a fresh locked daemon in between; then the result is
+    checked and sbx-daemon restarted onto the same store."""
+    out = subprocess.run(["bash", "-c", f'source "{KEYRING}"; sbx_keyring_fix_text'],
+                         capture_output=True, text=True, cwd=REPO, timeout=30).stdout
+    line = next(ln for ln in out.splitlines() if "--unlock --daemonize" in ln)
+    assert line.index("read -rs P") < line.index("pkill") < line.index("--unlock")
+    # The bracket keeps pkill from matching a shell whose own command line names the daemon.
+    assert "-f '[g]nome-keyring-daemon'" in line
+    assert out.index("Collection Locked") < out.index("systemctl --user restart sbx-daemon")
+    assert "--replace" in out  # says why --replace is not the fix
+    assert "README-sbx.md" in out  # the file-credential host's alternative is kept
+
+
+def test_the_launcher_and_deploy_checks_share_the_keyring_helpers():
+    for script in ("hive-launch", "deploy_checks.sh"):
+        body = (REPO / "scripts" / script).read_text()
+        assert "sbx_keyring_fix_text" in body, script
+        assert "sbx_daemon_predates_keyring" in body, script
+        assert "--unlock --daemonize" not in body, f"{script} still carries its own copy"
+    checks = (REPO / "scripts" / "deploy_checks.sh").read_text()
+    # The small file only: sourcing hive-common.sh would also load the deployment policy.
+    assert "source scripts/sbx-keyring.sh" in checks
+    assert "source scripts/hive-common.sh" not in checks
+
+
+def test_an_old_sbx_daemon_warns_but_does_not_refuse_the_launch():
+    """Start order is a hint, not proof: a keyring restarted while sbx-daemon already used
+    it looks the same. A refusal on a hint would block every sandboxed route."""
+    body = (REPO / "scripts" / "hive-launch").read_text()
+    fn = body[body.index("require_sandbox_keyring() {"):]
+    fn = fn[:fn.index("\n}\n")]
+    after = fn[fn.index("sbx_daemon_predates_keyring"):]
+    assert "die " not in after and "WARNING" in after

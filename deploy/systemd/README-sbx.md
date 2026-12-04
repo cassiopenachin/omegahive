@@ -54,9 +54,25 @@ printf x | timeout 10 secret-tool store --label=probe probe probe; echo "exit=$?
 pgrep -a gnome-keyring    # resident? then sbx will prefer it over the file
 ```
 
-**Operationally:** on a headless host, keep the credential on the file path. Routine
-launches never touch it, so a resident keyring daemon is harmless day to day — but the next
-`sbx login`, whenever that session expires, will hang if one is resident. Stop it first.
-A host that would rather have the keyring must unlock it at boot instead; either way,
-record the choice in this host's row in `docs/deployments/`, and rely on
-`deploy_checks.sh` check 9 to say when it stops being true.
+**Operationally:** a host has two stable choices.
+
+- **File credential:** keep `gnome-keyring-daemon` from running at all. This only holds on
+  a host where nothing else asks for a secret, because D-Bus activation restarts the
+  daemon, locked, on the first request.
+- **Unlocked keyring:** unlock the login keyring after each boot. This is the choice on a
+  host whose other tools (gh, Chrome) keep secrets there.
+
+Over SSH, unlocking means replacing the locked daemon rather than asking it. `--unlock`
+alone leaves the locked daemon in charge of the bus, and `--replace` needs
+`GNOME_KEYRING_CONTROL`, which an SSH shell lacks. `sbx_keyring_fix_text` in
+`scripts/sbx-keyring.sh` prints the procedure, and both `hive-launch` and
+`deploy_checks.sh` check 9 show it when they find the keyring locked.
+
+**sbx-daemon picks its store when it starts.** A daemon that started before the keyring
+existed keeps the file store, while the CLI saves to the keyring, and every `sbx create`
+then gets a 401 from the daemon. After any change of store, restart it with
+`systemctl --user restart sbx-daemon`. `hive-launch` and check 9 warn when sbx-daemon is
+older than the process serving the keyring. They only warn, because a keyring restarted
+while sbx-daemon already used it looks the same.
+
+Record the choice in this host's row in `docs/deployments/`.
