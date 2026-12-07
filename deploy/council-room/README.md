@@ -117,6 +117,7 @@ Each seat has a Slack account, `channels.slack.accounts.astra` or `.fable`. Each
 |---|---|---|---|
 | `#agi-maze-poc` | `C0CGP5HA34Z` | Fable | Astra |
 | `#pln-benchmarks` | `C0CG5SZGH3R` | Astra | Fable |
+| `#iter-harness` | `C0CQ8HFBHSN` | Fable | Astra |
 | `#omegahive` | `C0CHG32UGUT` | Astra | Fable |
 | `#hive-council` | `C0CHFKHH89W` | Astra | Fable |
 

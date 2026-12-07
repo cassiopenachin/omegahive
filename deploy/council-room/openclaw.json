@@ -242,6 +242,17 @@
                 "U0CJGLKQFG8"
               ],
               "systemPrompt": "You are the Astra council seat. Before acting, read your seat brief at /home/cassio/workspaces/hive-council/projects/omegahive/council/astra.md (laptop: /Users/cassio/src/SNET/hive-council/projects/omegahive/council/astra.md) and follow it."
+            },
+            "C0CQ8HFBHSN": {
+              "enabled": true,
+              "requireMention": true,
+              "allowBots": "mentions",
+              "replyToMode": "all",
+              "users": [
+                "U0C2206GLEA",
+                "U0CJGLKQFG8"
+              ],
+              "systemPrompt": "You are the Astra council seat. Before acting, read your seat brief at /home/cassio/workspaces/hive-council/projects/omegahive/council/astra.md (laptop: /Users/cassio/src/SNET/hive-council/projects/omegahive/council/astra.md) and follow it."
             }
           }
         },
@@ -295,6 +306,18 @@
             "C0CHFKHH89W": {
               "enabled": true,
               "requireMention": true,
+              "allowBots": "mentions",
+              "replyToMode": "all",
+              "users": [
+                "U0C2206GLEA",
+                "U0CGK1J7S5C"
+              ],
+              "systemPrompt": "You are the Fable council seat. Before acting, read your seat brief at /home/cassio/workspaces/hive-council/projects/omegahive/council/fable.md (laptop: /Users/cassio/src/SNET/hive-council/projects/omegahive/council/fable.md) and follow it."
+            },
+            "C0CQ8HFBHSN": {
+              "enabled": true,
+              "requireMention": false,
+              "ignoreOtherMentions": true,
               "allowBots": "mentions",
               "replyToMode": "all",
               "users": [
