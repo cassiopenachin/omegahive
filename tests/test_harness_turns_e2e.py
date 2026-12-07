@@ -1438,6 +1438,11 @@ def test_the_launch_kickoff_issues_only_stable_relative_worker_commands(deployme
     # The protocol explanation further down names the emit command a second time; it must
     # carry the same token, not the absolute file.
     assert f"run '{RELATIVE_EMIT} ...'" in prompt
+    # A sandboxed harness exempts these wrappers only when one is the whole command line
+    # (Codex's prefix rule): chained after a command no rule allows, a publication runs
+    # inside the sandbox and the hub refuses the write. The worker has to be told.
+    assert (f"Run {RELATIVE_BRIDGE} and {RELATIVE_EMIT} each as a command on its own, "
+            "never chained with others") in " ".join(prompt.split())
 
     no_absolute_worker_command(prompt, launched["task_root"])
     # The header is still informative: a worker is told where it lives, just not asked to
@@ -2794,3 +2799,48 @@ def test_the_keyring_check_runs_before_check_returns_and_before_the_clones():
     call = body.index("\n[ -n \"${HIVE_SKIP_KEYRING_CHECK:-}\" ] || require_sandbox_keyring\n")
     assert call < body.index('if [ -n "$CHECK_ONLY" ]; then')
     assert call < body.index('git clone --quiet "$WS_HUB"')
+
+
+def _archive_reviews(root: Path, dest: Path) -> subprocess.CompletedProcess[str]:
+    body = CLEANUP.read_text()
+    start = body.index("archive_reviews() {")
+    end = body.index("\n}\n", start) + 3
+    return subprocess.run(
+        ["bash", "-c", body[start:end] + '\narchive_reviews "$1" "$2"\n', "bash",
+         str(root), str(dest)], capture_output=True, text=True, timeout=30)
+
+
+def test_review_archive_keeps_subdirectories(tmp_path):
+    """`run/reviews/` holds a `failures/` directory of failed review attempts beside the
+    review files. A file-only copy dropped it from 18 roots on 2026-12-04."""
+    root = tmp_path / "sess-probe-0101"
+    reviews = root / "run" / "reviews"
+    (reviews / "failures").mkdir(parents=True)
+    (reviews / "review-1.md").write_text("verdict\n")
+    (reviews / "failures" / "review-0.txt").write_text("auth failed\n")
+    dest = tmp_path / "archive" / "probe"
+
+    out = _archive_reviews(root, dest)
+
+    assert out.returncode == 0, out.stderr
+    assert (dest / "review-1.md").read_text() == "verdict\n"
+    assert (dest / "failures" / "review-0.txt").read_text() == "auth failed\n"
+
+
+def test_review_archive_reports_a_failed_copy(tmp_path):
+    root = tmp_path / "sess-probe-0101"
+    (root / "run" / "reviews").mkdir(parents=True)
+    (root / "run" / "reviews" / "review-1.md").write_text("verdict\n")
+    blocker = tmp_path / "archive"
+    blocker.write_text("a file where the archive directory should be\n")
+
+    assert _archive_reviews(root, blocker / "probe").returncode != 0
+
+
+def test_a_root_whose_reviews_were_not_archived_is_kept():
+    """The reviews outlive the root, so a root whose reviews could not be copied must not
+    be removed: the failure skips to the next root before anything is deleted."""
+    body = CLEANUP.read_text()
+    call = body.index('archive_reviews "$root"')
+    after = body[call:body.index('rm -rf "$root"', call)]
+    assert "continue" in after, "a failed archive must skip the removal"
