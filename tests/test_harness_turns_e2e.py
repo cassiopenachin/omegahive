@@ -2456,7 +2456,10 @@ def test_the_antigravity_kit_ships_with_the_launcher_that_names_it():
     launch uses is the one that shipped with it. A map entry pointing at a directory this
     repository does not carry would build nothing and say so only at `sbx create`."""
     body = (REPO / "scripts" / "hive-launch").read_text()
-    assert 'antigravity)        SBX_AGENT=agy; SBX_AGENT_BIN=agy; SBX_KIT="$REPO_ROOT/kits/agy"' in body
+    assert (
+        'antigravity)        SBX_AGENT=agy; SBX_AGENT_BIN=agy; SBX_KIT="$REPO_ROOT/kits/agy"'
+        in body
+    )
     spec = REPO / "kits" / "agy" / "spec.yaml"
     assert spec.is_file(), "the kit the agent map names must be in the tree"
     text = spec.read_text()

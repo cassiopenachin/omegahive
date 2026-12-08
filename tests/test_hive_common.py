@@ -1870,7 +1870,10 @@ def test_a_task_root_kickoff_can_be_run_as_written():
     assert 'cd hive && ../run/review "<prompt>"' in k
     assert "@@WHERE@@" not in k and "@@" not in k
     assert "cd hive && cd hive" not in k
-    bare = [l for l in k.splitlines() if "../run/" in l and "cd hive && ../run/" not in l]
+    bare = [
+        line for line in k.splitlines()
+        if "../run/" in line and "cd hive && ../run/" not in line
+    ]
     assert not bare, f"commands that would run from the task root as written: {bare}"
 
 
@@ -2027,4 +2030,5 @@ def test_the_emit_wrapper_needs_no_tunnel_script(tmp_path):
 def test_the_launch_leaves_its_tunnel_command_for_the_emit_wrapper():
     body = (REPO / "scripts" / "hive-launch").read_text()
     defined = body.index('SPINE_TUNNEL_CMD="')
-    assert 'write_spine_tunnel "$RUN_DIR/spine-tunnel" "$SPINE_TUNNEL_CMD"' in body[defined:defined + 2000]
+    call = 'write_spine_tunnel "$RUN_DIR/spine-tunnel" "$SPINE_TUNNEL_CMD"'
+    assert call in body[defined:defined + 2000]
