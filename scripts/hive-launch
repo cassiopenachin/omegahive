@@ -258,7 +258,9 @@ CODE_BRANCH="worker/$TASK"                # the publication branch, fixed by the
 # launch: a prompt naming a task-specific absolute path forces a rule per task root, and
 # the next task necessarily falls out of it (capacity-view could not publish, 2026-08-21).
 # The relative contract therefore depends on the turn cwd being a clone root — anything
-# that moves it must change these tokens with it. They are separate variables from
+# that moves it must change these tokens with it, or tell the worker to enter a clone
+# first, which is what the kickoff does for the one harness that starts elsewhere
+# (kickoff_where_text, substituted at @@WHERE@@). They are separate variables from
 # WRAPPER/BRIDGE on purpose: operator output and half-launch recovery still name the real
 # files, because those are instructions for a human standing on this host.
 WORKER_EMIT="../run/emit"                 # what the worker types, from either clone root
@@ -290,15 +292,11 @@ read -r -d '' KICKOFF <<KICK || true
 You are hive worker $WORKER on task $TASK (run: $RUN).
 Your task root is $TASK_ROOT — everything you may write is inside it.
 Your clones: workspace $WS_ROOT · code $CODE_ROOT.
-Every command below is written relative to a clone root, and both clones sit beside the
-interface directory, so all of them resolve from the workspace clone and from the code
-clone alike. Your turn starts in the workspace clone; run them from a clone root.
+@@WHERE@@
 Your emit command:            $WORKER_EMIT --type <t> --task <task> --payload <json>
 Your workspace sync command:  $WORKER_BRIDGE sync workspace
 Your publication commands:    $WORKER_BRIDGE publish workspace   (your report/question commits)
                               $WORKER_BRIDGE publish code        (branch $CODE_BRANCH, opens/updates its PR)
-Run $WORKER_BRIDGE and $WORKER_EMIT each as a command on its own, never chained with others:
-a sandboxed harness exempts them only then, and otherwise the hub refuses your publication.
 First: $WORKER_BRIDGE sync workspace
 Your order: $REL in your workspace clone.
 Protocol: read projects/omegahive/WORKER.md there first and follow it exactly.
@@ -618,7 +616,16 @@ invoke. Follow WORKER.md, and state in your report which harness reviewed you an
 esac
 # Substituted rather than appended: the sentence belongs beside the Finishing sequence that
 # demands a review, not tacked on after "begin".
-KICKOFF="${KICKOFF/@@REVIEW@@/$REVIEW_LINE}"
+# The replacement is quoted: bash 5.2+ reads an unquoted `&` in it as the matched text.
+KICKOFF="${KICKOFF/@@REVIEW@@/"$REVIEW_LINE"}"
+
+# Where the worker's commands start, placed for the same reason: it depends on the route.
+# Antigravity under sbx is the one harness that starts each command in the task root (see
+# kickoff_where_text); every other route opens in the workspace clone, a host route through
+# tmux's -c and opencode through the project directory its argv names.
+if [ "$EXECUTABLE:$R_HARNESS" = "sbx:antigravity" ]; then TURN_START="task-root"; else TURN_START="clone"; fi
+KICKOFF=$(kickoff_with_start "$KICKOFF" "$TURN_START" "$(basename "$WS_ROOT")" \
+  "$WORKER_BRIDGE" "$WORKER_EMIT") || die "could not describe where this route's commands start"
 
 # Every name a route DECLARES must be set. Skipping an unset one silently is the defect
 # itself: on a sandboxed route the value is written into the VM's 0600 env file and, when it
@@ -949,6 +956,7 @@ if [ -n "$CHECK_ONLY" ]; then
   echo "  identity:   $MODEL @ $R_HARNESS ($R_VENDOR/$R_PROVIDER, $R_MARKET, pool $R_POOL, adapter $R_ADAPTER)"
   [ -z "$MODEL_ARG" ] || echo "              model overridden for this launch (route default: $R_MODEL)"
   echo "  task root:  $TASK_ROOT"
+  echo "  turn start: $TURN_START"
   printf '  argv:       '
   # The kickoff is shown as its SHAPE, never its text: a preflight that printed the prompt
   # would put the order's contents into every scrollback and paste that ever ran one.
@@ -1414,12 +1422,14 @@ if [ "$EXECUTABLE" = "sbx" ]; then
   # somebody's HEAD, because a deployment input that can change under us is not an input we
   # have authorized.
   SBX_KIT=""
+  # SBX_AGENT names the sbx template; SBX_AGENT_BIN the program that template installs,
+  # checked after create. The shell template installs none.
   case "$R_HARNESS" in
-    claude-code|claude) SBX_AGENT=claude ;;
-    codex)              SBX_AGENT=codex ;;
-    omp|shell)          SBX_AGENT=shell ;;
-    opencode)           SBX_AGENT=opencode ;;
-    antigravity)        SBX_AGENT=agy; SBX_KIT="$REPO_ROOT/kits/agy" ;;
+    claude-code|claude) SBX_AGENT=claude; SBX_AGENT_BIN=claude ;;
+    codex)              SBX_AGENT=codex; SBX_AGENT_BIN=codex ;;
+    omp|shell)          SBX_AGENT=shell; SBX_AGENT_BIN="" ;;
+    opencode)           SBX_AGENT=opencode; SBX_AGENT_BIN=opencode ;;
+    antigravity)        SBX_AGENT=agy; SBX_AGENT_BIN=agy; SBX_KIT="$REPO_ROOT/kits/agy" ;;
     *) die "route '$ROUTE_NAME' runs under sbx with harness '$R_HARNESS', and this build
   does not know which sbx agent image serves it. Add it to hive-launch's agent map, or
   run this harness on a non-sandboxed route." ;;
@@ -1675,11 +1685,14 @@ SBXENV
       SBX_KIT_ARG=(--kit "$SBX_KIT")
     fi
     echo "  sandbox: creating $SANDBOX (agent $SBX_AGENT${SBX_KIT:+ via kit $SBX_KIT}, billing $R_MARKET)  [${SECONDS}s]"
-    sbx create --quiet --name "$SANDBOX" --env-file "$SBX_ENV_FILE" \
+    # The output is kept, not discarded: the kit's setup steps run inside the create, and a
+    # failed one does not fail it. Their output is the only record of why (2026-12-08).
+    sbx create --name "$SANDBOX" --env-file "$SBX_ENV_FILE" \
       ${SBX_KIT_ARG+"${SBX_KIT_ARG[@]}"} \
       ${SBX_CREATE_ENV+"${SBX_CREATE_ENV[@]}"} \
-      "$SBX_AGENT" "$TASK_ROOT" "$WS_HUB" \
-      || die "sbx create failed for '$SANDBOX'; nothing was emitted and the clones are at $TASK_ROOT."
+      "$SBX_AGENT" "$TASK_ROOT" "$WS_HUB" >"$RUN_DIR/sbx-create.log" 2>&1 \
+      || die "sbx create failed for '$SANDBOX'; nothing was emitted and the clones are at $TASK_ROOT.
+  Its output: $RUN_DIR/sbx-create.log"
 
   fi
 
@@ -1726,6 +1739,20 @@ SBXENV
   this VM would run its Claude traffic on the proxy's API key while the spine fact says
   subscription. Remove it and launch again:  sbx rm $SANDBOX"
     echo "  sandbox: reviewer token in the VM environment (proxy injection off, apiKeyHelper cleared)  [${SECONDS}s]"
+  fi
+
+  # --- the agent itself, on BOTH paths ----------------------------------------------------
+  # A kit installs its agent during the create, and a failed install leaves a VM that
+  # launches "done" and a window that dies on `<agent>: not found` (2026-12-08). One check
+  # here turns that into a refusal before anything is emitted.
+  if [ -n "$SBX_AGENT_BIN" ]; then
+    sbx_agent_present "$SANDBOX" "$SBX_AGENT_BIN" || die "sandbox '$SANDBOX' has no '$SBX_AGENT_BIN', the agent this route runs. Its install
+  step failed during the create; the output is in $RUN_DIR/sbx-create.log (absent for a
+  sandbox that already existed). Either repair it in place with the kit's install command
+  (docs/omegahive_recovery_runbook.md, section 7) or remove it with 'sbx rm $SANDBOX', then
+  launch again with a fresh --worker id (the clones at $TASK_ROOT are left for
+  hive-cleanup). Nothing was emitted."
+    echo "  sandbox: agent '$SBX_AGENT_BIN' present  [${SECONDS}s]"
   fi
 
   # --- the spine tunnel, established on BOTH paths ---------------------------------------
@@ -1779,6 +1806,9 @@ SBXENV
   : "${SPINE_TUNNEL_LOG:=/tmp/spine-tunnel.log}"
   SPINE_TUNNEL_CMD="pgrep -x socat >/dev/null || { nohup sh -c 'while true; do socat TCP-LISTEN:5432,fork,reuseaddr,bind=127.0.0.1 PROXY:gateway.docker.internal:$SPINE_HOST:$SPINE_PORT,proxyport=3128; sleep 1; done' >'$SPINE_TUNNEL_LOG' 2>&1 </dev/null & }"
   sbx exec -d "$SANDBOX" bash -lc "$SPINE_TUNNEL_CMD" >/dev/null 2>&1 || true
+  # The same command, left where the emit wrapper finds it: a VM that stops loses this
+  # forwarder, and nothing here runs again on a restart (2026-12-08).
+  write_spine_tunnel "$RUN_DIR/spine-tunnel" "$SPINE_TUNNEL_CMD"
   # The return code above is deliberately ignored: `sbx exec -d` reports failure while
   # having launched (omp-arm runner, 2026-08-24). What is trusted is the tunnel ANSWERING,
   # which is checked here rather than assumed — a Postgres SSLRequest, whose reply proves

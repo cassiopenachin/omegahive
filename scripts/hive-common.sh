@@ -303,6 +303,85 @@ finding, and you say so.
 CONTRACTBODY
 }
 
+# The kickoff paragraph that says where the worker's commands run.
+#   kickoff_where_text <clone|task-root> <ws-dir-name> <bridge> <emit>
+# The issued commands are relative to a clone root (see WORKER_EMIT in hive-launch). Most
+# harnesses start every command in the workspace clone, and for those the commands must
+# also stand alone: Codex's exec policy exempts a wrapper only when it is the whole
+# command, and a chained publication runs sandboxed and is refused by the hub.
+# Antigravity under sbx starts each command in the task root and keeps no `cd` between
+# commands (measured 2026-12-08: a bare `../run/emit` exited 127), so its worker enters the
+# workspace clone in the same command, as the 2026-12-02 Neon worker did unprompted.
+kickoff_where_text() {
+  local start="$1" ws="$2" bridge="$3" emit="$4"
+  case "$start" in
+    clone) cat <<WHERE ;;
+Every command below is written relative to a clone root, and both clones sit beside the
+interface directory, so all of them resolve from the workspace clone and from the code
+clone alike. Your turn starts in the workspace clone; run them from a clone root.
+Run $bridge and $emit each as a command on its own, never chained with others:
+a sandboxed harness exempts them only then, and otherwise the hub refuses your publication.
+WHERE
+    task-root) cat <<WHERE ;;
+Every command below is written relative to the workspace clone ($ws), which sits beside
+the interface directory. Your harness starts each command in the task root and does not
+keep a cd from one command to the next, so each command below enters the workspace clone
+first, in the same command line. Run them exactly as written.
+WHERE
+    *) echo "kickoff_where_text: unknown start '$start'" >&2; return 1 ;;
+  esac
+}
+
+# The kickoff with its @@WHERE@@ marker replaced, and, for a task-root start, every issued
+# command (`<dir>/emit`, `<dir>/hive`, `<dir>/review`, wherever it appears) prefixed with
+# `cd <ws-dir> && `, so the First: line and every later mention can be run as written.
+#   kickoff_with_start <kickoff> <clone|task-root> <ws-dir-name> <bridge> <emit>
+# Replacements are quoted: bash 5.2+ reads an unquoted `&` in one as the matched text.
+kickoff_with_start() {
+  local k="$1" start="$2" ws="$3" bridge="$4" emit="$5" where prefix
+  where=$(kickoff_where_text "$start" "$ws" "$bridge" "$emit") || return 1
+  if [ "$start" = task-root ]; then
+    prefix="$(dirname "$emit")/"
+    k="${k//"$prefix"/"cd $ws && $prefix"}"
+  fi
+  printf '%s' "${k/@@WHERE@@/"$where"}"
+}
+
+# Succeeds when the sandbox has the agent it was created for. sbx installs a kit's agent
+# during `sbx create`, and a failed install does not fail the create (2026-12-08: the
+# launch reported done and the window died on `agy: not found`).
+sbx_agent_present() {  # sbx_agent_present <sandbox> <agent>
+  sbx exec "$1" bash -lc "command -v $2" >/dev/null 2>&1
+}
+
+# Writes the script the emit wrapper runs to reopen a sandbox's spine tunnel.
+#   write_spine_tunnel <path> <tunnel-command> [<local-port>]
+# The forwarder is a process in the VM, so a VM that stopped and started again has none.
+# The script does nothing outside a sandbox (the run directory is visible to the host too,
+# and a host must never get a forwarder), and nothing while a forwarder for the port is
+# running. That test reads the process list, not the port: a connection to the port would
+# open one to Postgres too, and Postgres logs each one that sends no startup packet.
+# setsid detaches the forwarder from the caller's session, so a harness that ends a
+# command's process group when the command returns does not take the tunnel with it.
+write_spine_tunnel() {
+  local path="$1" cmd="$2" port="${3:-5432}"
+  cat > "$path" <<TUNNEL
+#!/usr/bin/env bash
+# Reopens this task's spine tunnel after a VM restart. Written by hive-launch.
+[ -e "\${HIVE_SANDBOX_MARKER:-/usr/local/lib/sandbox/start-agent}" ] || exit 0
+pgrep -f "socat TCP-LISTEN:$port" >/dev/null 2>&1 && exit 0
+answers() { (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; }
+if command -v setsid >/dev/null 2>&1; then
+  setsid bash -c $(printf '%q' "$cmd") </dev/null >/dev/null 2>&1
+else
+  bash -c $(printf '%q' "$cmd") </dev/null >/dev/null 2>&1
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do answers && exit 0; sleep 0.5; done
+exit 0
+TUNNEL
+  chmod 755 "$path"
+}
+
 issue_worker_interface() {
   # issue_worker_interface <run-dir> <ws-root> <code-root> <code-branch> <run> <worker>
   #                        [<reviewer>]
@@ -388,6 +467,11 @@ check_result_refs() {
 check_result_refs "$@"
 WRAPCHECK
   cat >> "$WRAPPER" <<WRAP
+# A sandboxed task's spine tunnel is a process in its VM, and a VM that stops takes it with
+# it. The launch leaves the command that opens it beside this file; running it here brings
+# the write path back after any restart. Absent on host routes, and a no-op outside a VM.
+_tunnel="\$(dirname "\$0")/spine-tunnel"
+[ ! -x "\$_tunnel" ] || "\$_tunnel" || true
 # \`cd\` rather than \`env -C\`: -C is GNU coreutils >= 8.28 and does not exist on
 # macOS or the BSDs, so every wrapper issued to a non-GNU host failed at first use.
 # A subshell-free cd is exactly equivalent and portable everywhere.

@@ -368,8 +368,8 @@ class RouteEntry(BaseModel):
     ] | None = None
     # How hard this route's model is asked to think, when its harness can say so and the
     # model's own default is not the one wanted. It is a ROUTE fact and not a launcher
-    # constant: `or-glm-5.3` asks for `high` because GLM 5.3 defaults to `max`, and that is
-    # true of that model rather than of this deployment. Absent means "the model's default",
+    # constant: the GLM route asks for `high` because GLM 5.3 defaulted to `max`, and that
+    # was true of that model rather than of this deployment. Absent means "the model's default",
     # which is a different statement from any particular level and stays distinguishable
     # from one.
     reasoning_effort: str | None = Field(
