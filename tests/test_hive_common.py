@@ -1802,3 +1802,177 @@ def test_an_old_sbx_daemon_warns_but_does_not_refuse_the_launch():
     fn = fn[:fn.index("\n}\n")]
     after = fn[fn.index("sbx_daemon_predates_keyring"):]
     assert "die " not in after and "WARNING" in after
+
+
+# --- where a worker's commands start --------------------------------------------------
+#
+# The issued commands are `../run/…`, which resolve from a clone root. Every harness but
+# one starts its commands there. Antigravity under sbx starts each command in the task root
+# and does not carry a `cd` to the next one (measured 2026-12-08: a bare `../run/emit` exited
+# 127). The 2026-12-02 Neon worker coped by running `cd hive && ../run/emit …`, which the
+# kickoff then forbade for every harness, though only Codex's exec policy needs it.
+
+def _where(start: str) -> str:
+    r = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; source "{COMMON}"; '
+         'kickoff_where_text "$1" hive ../run/hive ../run/emit',
+         "bash", start],
+        capture_output=True, text=True, cwd=REPO, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return " ".join(r.stdout.split())
+
+
+def test_a_clone_start_keeps_the_relative_contract_and_the_no_chaining_rule():
+    text = _where("clone")
+    assert "Your turn starts in the workspace clone" in text
+    assert ("Run ../run/hive and ../run/emit each as a command on its own, "
+            "never chained with others") in text
+
+
+def test_a_task_root_start_tells_the_worker_to_enter_the_workspace_clone_first():
+    text = _where("task-root")
+    assert "starts each command in the task root" in text
+    assert "cd hive && ../run/hive sync workspace" in text
+    # The rule exists for an exec policy this harness does not have, and obeying it here is
+    # what left the 2026-12-08 worker with a command that could not resolve.
+    assert "never chained" not in text
+
+
+def test_an_unknown_start_is_refused_rather_than_guessed():
+    r = subprocess.run(
+        ["bash", "-c", f'source "{COMMON}"; kickoff_where_text elsewhere hive a b'],
+        capture_output=True, text=True, cwd=REPO, timeout=30)
+    assert r.returncode != 0
+
+
+# --- the agent a sandbox was built for is in it ------------------------------------------
+#
+# sbx installs a kit's agent during `sbx create`, and a failed install does not fail the
+# create: on 2026-12-08 a launch reported done and its window died on `agy: not found`.
+
+def _agent_present(installed: str, agent: str) -> int:
+    script = (
+        f'source "{COMMON}"; '
+        # A stand-in sbx: `exec <sandbox> bash -lc "command -v <agent>"` succeeds only for
+        # the one agent this VM "has".
+        f'sbx() {{ [ "$1" = exec ] && [ "$2" = vm ] && [ "$5" = "command -v {installed}" ]; }}; '
+        f'sbx_agent_present vm {agent}'
+    )
+    return subprocess.run(["bash", "-c", script], cwd=REPO, timeout=30).returncode
+
+
+def test_an_installed_agent_is_found():
+    assert _agent_present("agy", "agy") == 0
+
+
+def test_a_missing_agent_is_reported():
+    assert _agent_present("claude", "agy") != 0
+
+
+def test_the_launch_checks_the_agent_after_the_sandbox_exists_on_both_paths():
+    body = (REPO / "scripts" / "hive-launch").read_text()
+    create = body.index('sbx create --name "$SANDBOX"')
+    check = body.index('sbx_agent_present "$SANDBOX" "$SBX_AGENT"')
+    # After the create, and outside the create-only branch, so a re-attach is checked too.
+    assert create < check
+    assert body.index("# --- the subscription credential posture, on BOTH paths") < check
+    # The create's own output is kept where the refusal points, not thrown away.
+    assert '>"$RUN_DIR/sbx-create.log" 2>&1' in body[create:create + 600]
+    assert "--quiet" not in body[create:create + 200]
+
+
+# --- the spine tunnel comes back with its VM ------------------------------------------
+#
+# The forwarder is a process in the VM, and a VM that stops takes it. hive-launch opens it
+# at launch only, so a sandbox restarted afterwards had no write path (2026-12-08). The
+# emit wrapper now reopens it, through a script the launch leaves in the run directory.
+
+def _tunnel_script(tmp_path: Path, port: int) -> tuple[Path, Path]:
+    ran = tmp_path / "tunnel-cmd-ran"
+    script = tmp_path / "run" / "spine-tunnel"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; source "{COMMON}"; write_spine_tunnel "$1" "$2" "$3"',
+         "bash", str(script), f"touch '{ran}'", str(port)],
+        capture_output=True, text=True, cwd=REPO, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return script, ran
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_the_tunnel_script_does_nothing_outside_a_sandbox(tmp_path):
+    script, ran = _tunnel_script(tmp_path, _free_port())
+    env = {**os.environ, "HIVE_SANDBOX_MARKER": str(tmp_path / "no-such-marker")}
+    assert subprocess.run([str(script)], env=env, timeout=30).returncode == 0
+    assert not ran.exists(), "a host emit must never open a forwarder on the host"
+
+
+def test_the_tunnel_script_reopens_a_closed_tunnel_inside_a_sandbox(tmp_path):
+    marker = tmp_path / "start-agent"
+    marker.write_text("")
+    script, ran = _tunnel_script(tmp_path, _free_port())
+    env = {**os.environ, "HIVE_SANDBOX_MARKER": str(marker)}
+    assert subprocess.run([str(script)], env=env, timeout=60).returncode == 0
+    assert ran.exists()
+
+
+def test_the_tunnel_script_leaves_an_answering_tunnel_alone(tmp_path):
+    import socket
+    marker = tmp_path / "start-agent"
+    marker.write_text("")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        script, ran = _tunnel_script(tmp_path, listener.getsockname()[1])
+        env = {**os.environ, "HIVE_SANDBOX_MARKER": str(marker)}
+        assert subprocess.run([str(script)], env=env, timeout=30).returncode == 0
+    assert not ran.exists()
+
+
+def _issue_interface(tmp_path: Path) -> Path:
+    run_dir = tmp_path / "run"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+    r = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; source "{COMMON}"; '
+         'issue_worker_interface "$1" "$2" "$3" "$4" "$5" "$6"',
+         "bash", str(run_dir), str(repo), str(repo), "worker/x", "run1", "w1"],
+        capture_output=True, text=True, cwd=str(REPO), timeout=120,
+        env={**os.environ, "OMEGA_DIR": str(REPO)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    return run_dir
+
+
+def test_the_emit_wrapper_reopens_the_tunnel_before_it_emits(tmp_path):
+    run_dir = _issue_interface(tmp_path)
+    ran = tmp_path / "tunnel-ran"
+    tunnel = run_dir / "spine-tunnel"
+    tunnel.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+    tunnel.chmod(0o755)
+    env = {**os.environ, "HIVE_CLI_CMD": "true"}
+    r = subprocess.run([str(run_dir / "emit"), "--type", "x"], env=env,
+                       capture_output=True, text=True, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ran.exists()
+
+
+def test_the_emit_wrapper_needs_no_tunnel_script(tmp_path):
+    """Host routes have none, and their emits must not change."""
+    run_dir = _issue_interface(tmp_path)
+    env = {**os.environ, "HIVE_CLI_CMD": "true"}
+    r = subprocess.run([str(run_dir / "emit"), "--type", "x"], env=env,
+                       capture_output=True, text=True, cwd=str(tmp_path), timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_the_launch_leaves_its_tunnel_command_for_the_emit_wrapper():
+    body = (REPO / "scripts" / "hive-launch").read_text()
+    defined = body.index('SPINE_TUNNEL_CMD="')
+    assert 'write_spine_tunnel "$RUN_DIR/spine-tunnel" "$SPINE_TUNNEL_CMD"' in body[defined:defined + 2000]

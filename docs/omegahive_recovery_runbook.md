@@ -161,3 +161,32 @@ change of this kind, and has its own procedure: `docs/archive/omegahive_hive_use
 standing rollback). Its replay-identity check reuses `scripts/replay_identity.sql` — an
 ordered-event checksum bounded by a sequence number, so a restored copy can be compared
 against a live spine that has kept growing since the dump was taken.
+
+## 7. A worker's window died
+
+A worker runs in a tmux window that `hive-launch` names after the task, and the window is
+kept after its command exits. When the harness exits early (a crash, or a sandbox whose
+agent is missing), restart the same command in the same window. The task keeps its worker,
+its clones and its board state, so this is not a relaunch, which the board refuses for an
+owned task.
+
+```bash
+R=~/work/<worker>                 # the task root, e.g. ~/work/sess-describe-a-and-b-1208
+tmux respawn-window -t hive:<task> -e HIVE_KICKOFF="$(cat $R/kickoff.txt)" \
+  -e HIVE_REVIEW_DIR=$R/run/reviews -e HIVE_REVIEW_CONTRACT=$R/run/review-contract.md
+```
+
+A route that declares `runner.inherit_env` names needs those passed with `-e` too.
+
+On a sandboxed route, `sbx run` starts the VM again if it had stopped. The VM's spine tunnel
+does not survive a stop, but the worker's emit wrapper reopens it on the next emit, from the
+command the launch left in `$R/run/spine-tunnel`.
+
+If the window died with `<agent>: not found`, the kit's install step failed when the
+sandbox was created. Launches now refuse such a sandbox before opening a window; one that
+predates that check can be repaired in place by running the kit's own install command
+(`setup.install` in `kits/<kit>/spec.yaml`) inside it, then respawning. For Antigravity:
+
+```bash
+sbx exec hive-<task> bash -lc 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+```

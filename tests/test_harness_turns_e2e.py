@@ -1428,6 +1428,8 @@ def worker_env(dep, launched) -> dict:
 def test_the_launch_kickoff_issues_only_stable_relative_worker_commands(deployment):
     launched = launch_a_fresh_task(deployment, "path-contract")
     prompt = launched["prompt"]
+    assert "@@WHERE@@" not in prompt, "where the commands start was never substituted in"
+    assert "Your turn starts in the workspace clone" in " ".join(prompt.split())
 
     assert f"First: {RELATIVE_BRIDGE} sync workspace" in prompt.splitlines(), (
         "the very first instruction must be the stable token, on its own line"
@@ -2305,6 +2307,31 @@ def test_a_host_reviewer_on_a_sandboxed_route_is_refused_at_the_launch(deploymen
     proc = launch(dep, order_for(dep, "sbx-vm-reviewer"), "--check",
                   env=launch_env(dep, stub_tmux(dep)))
     assert "claude-cli" not in (proc.stdout + proc.stderr)
+
+
+def test_only_antigravity_under_sbx_starts_its_commands_in_the_task_root(deployment):
+    """The kickoff's account of where commands run is chosen from the route, and the
+    preflight shows the choice. Antigravity's session under sbx starts each command in the
+    task root (2026-12-08); a host route opens in the workspace clone through tmux, and so
+    does an unsandboxed Antigravity route."""
+    dep = deployment
+    home = dep["tmp"] / "agy-home"
+    token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    token.parent.mkdir(parents=True, exist_ok=True)
+    token.write_text("{}\n")
+    sbx_agy = runner(executable="sbx", args=["run", "--name", "{{sandbox}}", "agy"])
+    cases = [
+        ("agy-sbx", route(harness="antigravity", runner=sbx_agy, reviewer="opus-in-sandbox"),
+         "task-root"),
+        ("agy-host", route(harness="antigravity", reviewer="claude-cli"), "clone"),
+        ("fake-host", route(), "clone"),
+    ]
+    for task, r, start in cases:
+        set_catalog(dep, r)
+        proc = launch(dep, order_for(dep, f"turn-start-{task}"), "--check",
+                      env=launch_env(dep, stub_tmux(dep), HOME=str(home)))
+        out = proc.stdout + proc.stderr
+        assert f"turn start: {start}" in out, f"{task}: {out}"
 
 
 def test_a_sandboxed_route_with_no_provider_routing_still_needs_no_reviewer(deployment):
