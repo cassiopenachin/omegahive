@@ -176,7 +176,11 @@ tmux respawn-window -t hive:<task> -e HIVE_KICKOFF="$(cat $R/kickoff.txt)" \
   -e HIVE_REVIEW_DIR=$R/run/reviews -e HIVE_REVIEW_CONTRACT=$R/run/review-contract.md
 ```
 
-A route that declares `runner.inherit_env` names needs those passed with `-e` too.
+This covers sandboxed routes, whose provider settings live in the VM, and host routes that
+route no model. A host route that declares `runner.inherit_env`, `runner.inherit_env_as`
+or `runner.env` also had those names, renames and endpoints set on its window by the
+launch (`TMUX_ENV` in `scripts/hive-launch`). Pass each of them with `-e` as well, or the
+harness comes back on the wrong provider.
 
 On a sandboxed route, `sbx run` starts the VM again if it had stopped. The VM's spine tunnel
 does not survive a stop, but the worker's emit wrapper reopens it on the next emit, from the

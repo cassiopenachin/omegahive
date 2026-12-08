@@ -616,16 +616,16 @@ invoke. Follow WORKER.md, and state in your report which harness reviewed you an
 esac
 # Substituted rather than appended: the sentence belongs beside the Finishing sequence that
 # demands a review, not tacked on after "begin".
-KICKOFF="${KICKOFF/@@REVIEW@@/$REVIEW_LINE}"
+# The replacement is quoted: bash 5.2+ reads an unquoted `&` in it as the matched text.
+KICKOFF="${KICKOFF/@@REVIEW@@/"$REVIEW_LINE"}"
 
-# Where the worker's commands start, substituted for the same reason: it depends on the
-# route. Antigravity under sbx is the one harness that starts each command in the task root
-# (see kickoff_where_text); every other route opens in the workspace clone, a host route
-# through tmux's -c and opencode through the project directory its argv names.
+# Where the worker's commands start, placed for the same reason: it depends on the route.
+# Antigravity under sbx is the one harness that starts each command in the task root (see
+# kickoff_where_text); every other route opens in the workspace clone, a host route through
+# tmux's -c and opencode through the project directory its argv names.
 if [ "$EXECUTABLE:$R_HARNESS" = "sbx:antigravity" ]; then TURN_START="task-root"; else TURN_START="clone"; fi
-WHERE_TEXT=$(kickoff_where_text "$TURN_START" "$(basename "$WS_ROOT")" "$WORKER_BRIDGE" "$WORKER_EMIT") \
-  || die "could not describe where this route's commands start"
-KICKOFF="${KICKOFF/@@WHERE@@/$WHERE_TEXT}"
+KICKOFF=$(kickoff_with_start "$KICKOFF" "$TURN_START" "$(basename "$WS_ROOT")" \
+  "$WORKER_BRIDGE" "$WORKER_EMIT") || die "could not describe where this route's commands start"
 
 # Every name a route DECLARES must be set. Skipping an unset one silently is the defect
 # itself: on a sandboxed route the value is written into the VM's 0600 env file and, when it
@@ -1422,12 +1422,14 @@ if [ "$EXECUTABLE" = "sbx" ]; then
   # somebody's HEAD, because a deployment input that can change under us is not an input we
   # have authorized.
   SBX_KIT=""
+  # SBX_AGENT names the sbx template; SBX_AGENT_BIN the program that template installs,
+  # checked after create. The shell template installs none.
   case "$R_HARNESS" in
-    claude-code|claude) SBX_AGENT=claude ;;
-    codex)              SBX_AGENT=codex ;;
-    omp|shell)          SBX_AGENT=shell ;;
-    opencode)           SBX_AGENT=opencode ;;
-    antigravity)        SBX_AGENT=agy; SBX_KIT="$REPO_ROOT/kits/agy" ;;
+    claude-code|claude) SBX_AGENT=claude; SBX_AGENT_BIN=claude ;;
+    codex)              SBX_AGENT=codex; SBX_AGENT_BIN=codex ;;
+    omp|shell)          SBX_AGENT=shell; SBX_AGENT_BIN="" ;;
+    opencode)           SBX_AGENT=opencode; SBX_AGENT_BIN=opencode ;;
+    antigravity)        SBX_AGENT=agy; SBX_AGENT_BIN=agy; SBX_KIT="$REPO_ROOT/kits/agy" ;;
     *) die "route '$ROUTE_NAME' runs under sbx with harness '$R_HARNESS', and this build
   does not know which sbx agent image serves it. Add it to hive-launch's agent map, or
   run this harness on a non-sandboxed route." ;;
@@ -1743,13 +1745,15 @@ SBXENV
   # A kit installs its agent during the create, and a failed install leaves a VM that
   # launches "done" and a window that dies on `<agent>: not found` (2026-12-08). One check
   # here turns that into a refusal before anything is emitted.
-  sbx_agent_present "$SANDBOX" "$SBX_AGENT" || die "sandbox '$SANDBOX' has no '$SBX_AGENT', the agent this route runs. The kit's
-  install step failed during the create; its output is in $RUN_DIR/sbx-create.log (absent
-  for a sandbox that already existed). Remove the sandbox, then launch again with a fresh
-  --worker id (the clones at $TASK_ROOT are left for hive-cleanup):
-    sbx rm $SANDBOX
-  Nothing was emitted."
-  echo "  sandbox: agent '$SBX_AGENT' present  [${SECONDS}s]"
+  if [ -n "$SBX_AGENT_BIN" ]; then
+    sbx_agent_present "$SANDBOX" "$SBX_AGENT_BIN" || die "sandbox '$SANDBOX' has no '$SBX_AGENT_BIN', the agent this route runs. Its install
+  step failed during the create; the output is in $RUN_DIR/sbx-create.log (absent for a
+  sandbox that already existed). Either repair it in place with the kit's install command
+  (docs/omegahive_recovery_runbook.md, section 7) or remove it with 'sbx rm $SANDBOX', then
+  launch again with a fresh --worker id (the clones at $TASK_ROOT are left for
+  hive-cleanup). Nothing was emitted."
+    echo "  sandbox: agent '$SBX_AGENT_BIN' present  [${SECONDS}s]"
+  fi
 
   # --- the spine tunnel, established on BOTH paths ---------------------------------------
   # Two pieces, both scoped to THIS sandbox: an allow rule for exactly the spine's address,

@@ -591,7 +591,7 @@ def test_the_launcher_names_the_generated_config_to_the_sandbox(tmp_path):
     """
     launch = (REPO / "scripts" / "hive-launch").read_text()
     assert "OPENCODE_CONFIG=%s" in launch
-    assert "opencode)           SBX_AGENT=opencode ;;" in launch
+    assert "opencode)           SBX_AGENT=opencode; SBX_AGENT_BIN=opencode ;;" in launch
     # No kit: `sbx create opencode` is a first-class agent, unlike the Antigravity harness.
     agent_map = launch.split("SBX_KIT=\"\"", 1)[1].split("esac", 1)[0]
     opencode_line = [ln for ln in agent_map.splitlines() if "SBX_AGENT=opencode" in ln]
@@ -1832,10 +1832,54 @@ def test_a_clone_start_keeps_the_relative_contract_and_the_no_chaining_rule():
 def test_a_task_root_start_tells_the_worker_to_enter_the_workspace_clone_first():
     text = _where("task-root")
     assert "starts each command in the task root" in text
-    assert "cd hive && ../run/hive sync workspace" in text
     # The rule exists for an exec policy this harness does not have, and obeying it here is
     # what left the 2026-12-08 worker with a command that could not resolve.
     assert "never chained" not in text
+
+
+# A kickoff shaped like hive-launch's: the marker, then every issued command, including in
+# prose and in the review line.
+_KICKOFF = """header
+@@WHERE@@
+Your emit command:            ../run/emit --type <t> --task <task> --payload <json>
+Your workspace sync command:  ../run/hive sync workspace
+First: ../run/hive sync workspace
+run '../run/emit ...' with only the remaining flags.
+Your independent review command:  ../run/review "<prompt>"
+end"""
+
+
+def _placed(start: str) -> str:
+    r = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; source "{COMMON}"; '
+         'kickoff_with_start "$1" "$2" hive ../run/hive ../run/emit',
+         "bash", _KICKOFF, start],
+        capture_output=True, text=True, cwd=REPO, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def test_a_task_root_kickoff_can_be_run_as_written():
+    """Every command the worker is handed enters the workspace clone first, including the
+    First: line, and the `&&` survives the substitution (bash 5.2+ reads an unquoted `&` in
+    a replacement as the matched text, which turned it into `@@WHERE@@@@WHERE@@`)."""
+    k = _placed("task-root")
+    assert "First: cd hive && ../run/hive sync workspace" in k.splitlines()
+    assert "cd hive && ../run/emit --type <t>" in k
+    assert "run 'cd hive && ../run/emit ...'" in k
+    assert 'cd hive && ../run/review "<prompt>"' in k
+    assert "@@WHERE@@" not in k and "@@" not in k
+    assert "cd hive && cd hive" not in k
+    bare = [l for l in k.splitlines() if "../run/" in l and "cd hive && ../run/" not in l]
+    assert not bare, f"commands that would run from the task root as written: {bare}"
+
+
+def test_a_clone_kickoff_keeps_its_commands_unchanged():
+    k = _placed("clone")
+    assert "First: ../run/hive sync workspace" in k.splitlines()
+    assert "cd hive" not in k
+    assert "never chained with others" in " ".join(k.split())
+    assert "@@WHERE@@" not in k
 
 
 def test_an_unknown_start_is_refused_rather_than_guessed():
@@ -1872,9 +1916,13 @@ def test_a_missing_agent_is_reported():
 def test_the_launch_checks_the_agent_after_the_sandbox_exists_on_both_paths():
     body = (REPO / "scripts" / "hive-launch").read_text()
     create = body.index('sbx create --name "$SANDBOX"')
-    check = body.index('sbx_agent_present "$SANDBOX" "$SBX_AGENT"')
+    check = body.index('sbx_agent_present "$SANDBOX" "$SBX_AGENT_BIN"')
     # After the create, and outside the create-only branch, so a re-attach is checked too.
     assert create < check
+    # The shell template installs no program, so its routes have nothing to check: naming
+    # the template itself (`command -v shell`) refused every omp route.
+    assert 'omp|shell)          SBX_AGENT=shell; SBX_AGENT_BIN=""' in body
+    assert '[ -n "$SBX_AGENT_BIN" ]' in body[check - 200:check]
     assert body.index("# --- the subscription credential posture, on BOTH paths") < check
     # The create's own output is kept where the refusal points, not thrown away.
     assert '>"$RUN_DIR/sbx-create.log" 2>&1' in body[create:create + 600]
@@ -1922,16 +1970,20 @@ def test_the_tunnel_script_reopens_a_closed_tunnel_inside_a_sandbox(tmp_path):
     assert ran.exists()
 
 
-def test_the_tunnel_script_leaves_an_answering_tunnel_alone(tmp_path):
-    import socket
+def test_the_tunnel_script_leaves_a_running_forwarder_alone(tmp_path):
+    """Decided from the process list, not by connecting: a connection to the forwarder
+    opens one to Postgres, which logs every one that sends no startup packet."""
     marker = tmp_path / "start-agent"
     marker.write_text("")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        script, ran = _tunnel_script(tmp_path, listener.getsockname()[1])
+    port = _free_port()
+    # A process whose command line is the forwarder loop's, as pgrep -f sees it.
+    fwd = subprocess.Popen(["sh", "-c", f"sleep 30; : socat TCP-LISTEN:{port},fork"])
+    try:
+        script, ran = _tunnel_script(tmp_path, port)
         env = {**os.environ, "HIVE_SANDBOX_MARKER": str(marker)}
         assert subprocess.run([str(script)], env=env, timeout=30).returncode == 0
+    finally:
+        fwd.kill()
     assert not ran.exists()
 
 

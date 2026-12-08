@@ -323,13 +323,28 @@ Run $bridge and $emit each as a command on its own, never chained with others:
 a sandboxed harness exempts them only then, and otherwise the hub refuses your publication.
 WHERE
     task-root) cat <<WHERE ;;
-Every command below is written relative to a clone root, and both clones sit beside the
-interface directory. Your harness starts each command in the task root and does not keep
-a cd from one command to the next, so enter the workspace clone in the same command:
-cd $ws && $bridge sync workspace, and likewise for every command named below.
+Every command below is written relative to the workspace clone ($ws), which sits beside
+the interface directory. Your harness starts each command in the task root and does not
+keep a cd from one command to the next, so each command below enters the workspace clone
+first, in the same command line. Run them exactly as written.
 WHERE
     *) echo "kickoff_where_text: unknown start '$start'" >&2; return 1 ;;
   esac
+}
+
+# The kickoff with its @@WHERE@@ marker replaced, and, for a task-root start, every issued
+# command (`<dir>/emit`, `<dir>/hive`, `<dir>/review`, wherever it appears) prefixed with
+# `cd <ws-dir> && `, so the First: line and every later mention can be run as written.
+#   kickoff_with_start <kickoff> <clone|task-root> <ws-dir-name> <bridge> <emit>
+# Replacements are quoted: bash 5.2+ reads an unquoted `&` in one as the matched text.
+kickoff_with_start() {
+  local k="$1" start="$2" ws="$3" bridge="$4" emit="$5" where prefix
+  where=$(kickoff_where_text "$start" "$ws" "$bridge" "$emit") || return 1
+  if [ "$start" = task-root ]; then
+    prefix="$(dirname "$emit")/"
+    k="${k//"$prefix"/"cd $ws && $prefix"}"
+  fi
+  printf '%s' "${k/@@WHERE@@/"$where"}"
 }
 
 # Succeeds when the sandbox has the agent it was created for. sbx installs a kit's agent
@@ -343,7 +358,9 @@ sbx_agent_present() {  # sbx_agent_present <sandbox> <agent>
 #   write_spine_tunnel <path> <tunnel-command> [<local-port>]
 # The forwarder is a process in the VM, so a VM that stopped and started again has none.
 # The script does nothing outside a sandbox (the run directory is visible to the host too,
-# and a host must never get a forwarder), and nothing when the port already answers.
+# and a host must never get a forwarder), and nothing while a forwarder for the port is
+# running. That test reads the process list, not the port: a connection to the port would
+# open one to Postgres too, and Postgres logs each one that sends no startup packet.
 # setsid detaches the forwarder from the caller's session, so a harness that ends a
 # command's process group when the command returns does not take the tunnel with it.
 write_spine_tunnel() {
@@ -352,8 +369,8 @@ write_spine_tunnel() {
 #!/usr/bin/env bash
 # Reopens this task's spine tunnel after a VM restart. Written by hive-launch.
 [ -e "\${HIVE_SANDBOX_MARKER:-/usr/local/lib/sandbox/start-agent}" ] || exit 0
+pgrep -f "socat TCP-LISTEN:$port" >/dev/null 2>&1 && exit 0
 answers() { (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; }
-answers && exit 0
 if command -v setsid >/dev/null 2>&1; then
   setsid bash -c $(printf '%q' "$cmd") </dev/null >/dev/null 2>&1
 else
