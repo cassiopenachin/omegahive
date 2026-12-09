@@ -242,3 +242,36 @@ def test_check_11b_names_the_entry_point(tmp_path):
     assert "[FAIL] 11b." in out
     missing = out.splitlines()[0].split(": ", 1)[1].split()
     assert "hive" in missing
+
+
+# --- the council map: which council channel and author seat each run's attention goes to ---
+
+COUNCIL = {"agimaze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA"},
+           "omegahive": {"channel": "C0CHG32UGUT", "author": "U0BBBBBBBBB"}}
+
+
+def test_no_council_map_means_no_council_routing(tmp_path):
+    assert resolve(ENV, tmp_path / "absent.json")["council"] == {}
+
+
+def test_the_council_map_is_kept_whole_per_run(tmp_path):
+    values = resolve(ENV, _write(tmp_path, {"council": COUNCIL}))
+    assert values["council"] == COUNCIL
+
+
+@pytest.mark.parametrize(
+    "council",
+    [
+        {"agimaze": {"channel": "C0CGP5HA34Z"}},                                # no author
+        {"agimaze": {"channel": "#agi-maze", "author": "U0AAAAAAAAA"}},         # a name, not an ID
+        {"agimaze": {"channel": "C0CGP5HA34Z", "author": "Fable"}},             # a name, not an ID
+        {"agimaze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA", "x": 1}},
+        {"agi maze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA"}},      # run charset
+        {"agimaze": "C0CGP5HA34Z"},
+        ["agimaze"],
+    ],
+)
+def test_an_invalid_council_map_names_the_field(tmp_path, council):
+    with pytest.raises(DeploymentError) as exc:
+        resolve(ENV, _write(tmp_path, {"council": council}))
+    assert exc.value.field.startswith("council")

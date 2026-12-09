@@ -15,6 +15,9 @@
     "web_login": "operator@example.com",
     "slack": {"team": "T0000000000", "channel": "C0000000000", "user": "U0000000000"}
   },
+  "council": {
+    "example-run": {"channel": "C0000000001", "author": "U0000000001"}
+  },
   "bounds": {
     "max_concurrent": 4,
     "wip_review_max": 3,
