@@ -1,0 +1,266 @@
+"""The approval executor's decisions: who may request, who may approve, what is recorded,
+and what is reported (M3 disposition C1, C3, C4, C6)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from omegahive.executor.core import ACTION_ID, Executor, operation_id
+from omegahive.executor.proposals import ProposalStore
+from omegahive.executor.request import render_request
+from omegahive.operations import NUDGE_NOTE
+
+CHANNEL, AUTHOR, APPROVER, TEAM = "C0AGIMAZE1", "U0FABLE01", "U0CASSIO1", "T0HIVE001"
+THREAD = "1800000000.000001"
+COUNCIL = {"agimaze": {"channel": CHANNEL, "author": AUTHOR}}
+
+
+class FakeSlack:
+    def __init__(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+        self.updates: list[dict[str, Any]] = []
+        self._n = 0
+
+    def post(self, channel, text, *, thread_ts=None, blocks=None):
+        self._n += 1
+        ts = f"1900000000.{self._n:06d}"
+        self.posts.append({"channel": channel, "text": text, "thread_ts": thread_ts,
+                           "blocks": blocks, "ts": ts})
+        return ts
+
+    def update(self, channel, ts, text, blocks):
+        self.updates.append({"channel": channel, "ts": ts, "text": text, "blocks": blocks})
+
+
+class FakeOps:
+    def __init__(self) -> None:
+        self.context = {"status": "blocked", "owner": "w-t1", "latest_question_seq": 7,
+                        "answered": False}
+        self.calls: list[dict[str, Any]] = []
+        self.receipts: dict[str, dict[str, Any]] = {}
+        self.answer_receipt: dict[str, Any] = {"status": "done", "notes": [],
+                                               "answer_sha": "a" * 40, "message": "done"}
+        self.nudge_receipt: dict[str, Any] = {"status": "done", "notes": [], "message": "done"}
+
+    def answer_context(self, run, task):
+        return dict(self.context)
+
+    def operate(self, operation, operation_id, params, *, surface="cli", login=None,
+                context=None):
+        self.calls.append({"operation": operation, "operation_id": operation_id,
+                           "params": dict(params), "surface": surface, "login": login,
+                           "context": dict(context or {})})
+        if operation_id in self.receipts:
+            return {**self.receipts[operation_id], "replayed": True}
+        receipt = dict(self.answer_receipt if operation == "answer" else self.nudge_receipt)
+        self.receipts[operation_id] = receipt
+        return receipt
+
+
+@pytest.fixture
+def rig(tmp_path):
+    slack, ops = FakeSlack(), FakeOps()
+    store = ProposalStore(tmp_path / "proposals")
+    threads = {"agimaze/t1": {"channel": CHANNEL, "ts": THREAD}}
+    ex = Executor(slack, ops, store, COUNCIL, approver=APPROVER, team=TEAM,
+                  threads=lambda: threads, pending=tmp_path / "pending")
+    ex.slack, ex.ops, ex.store, ex.tmp = slack, ops, store, tmp_path  # type: ignore[attr-defined]
+    return ex
+
+
+def escape(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def request(rig, answer="Use event time.", *, ts="1850000000.000001", user=AUTHOR,
+            seq=7, thread=THREAD, **extra):
+    event = {"type": "message", "channel": CHANNEL, "user": user, "ts": ts,
+             "thread_ts": thread, "text": escape(render_request("agimaze", "t1", seq, answer)),
+             **extra}
+    rig.on_message(event)
+    return rig.slack.posts[-1] if rig.slack.posts else None
+
+
+def click(rig, reply, *, user=APPROVER, team=TEAM, value=None):
+    rig.on_block_action({
+        "type": "block_actions", "user": {"id": user}, "team": {"id": team},
+        "container": {"channel_id": reply["channel"], "message_ts": reply["ts"]},
+        "actions": [{"action_id": ACTION_ID, "action_ts": "1.5",
+                     "value": value if value is not None
+                     else reply["blocks"][-1]["elements"][0]["value"]}]})
+
+
+def shown(reply) -> str:
+    return "".join(b["text"]["text"] for b in reply["blocks"]
+                   if b["type"] == "section" and b["text"]["type"] == "plain_text")
+
+
+# --- publication -----------------------------------------------------------------------------
+
+def test_a_request_gets_a_reply_showing_the_exact_answer_with_an_approve_button(rig):
+    answer = "Line one.\n```\nif a < b & c:\n```\nLiteral &lt; stays."
+    reply = request(rig, answer)
+    assert reply["thread_ts"] == THREAD and shown(reply) == answer
+    assert reply["blocks"][-1]["elements"][0]["action_id"] == ACTION_ID
+    assert f"<@{AUTHOR}>" in reply["blocks"][0]["text"]["text"]
+    saved = json.loads(next((rig.tmp / "proposals").glob("*.json")).read_text())
+    assert saved["answer"] == answer and saved["owner"] == "w-t1"
+
+
+def test_a_long_answer_is_shown_whole_across_blocks(rig):
+    answer = "\n".join(f"line {i} " + "x" * 80 for i in range(200))
+    reply = request(rig, answer)
+    assert shown(reply) == answer
+    assert all(len(b["text"]["text"]) <= 3000 for b in reply["blocks"] if b["type"] == "section")
+    assert len(reply["blocks"]) <= 50                      # Block Kit's per-message limit
+
+
+def test_the_largest_answer_fits_one_reply(rig):
+    from omegahive.answer_block import MAX_CHARS
+    reply = request(rig, "y" * MAX_CHARS)
+    assert shown(reply) == "y" * MAX_CHARS and len(reply["blocks"]) <= 50
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"user": "U0SOMEONE"}, "author seat"),
+    ({"thread": "1800000000.999999"}, "not the council thread"),
+    ({"seq": 6}, "not the task's latest"),
+])
+def test_a_request_outside_its_bounds_is_refused_in_the_thread(rig, change, why):
+    request(rig, **change)
+    assert len(rig.slack.posts) == 1 and why in rig.slack.posts[0]["text"]
+    assert rig.slack.posts[0]["blocks"] is None
+
+
+def test_a_request_for_an_answered_question_is_refused(rig):
+    rig.ops.context["answered"] = True
+    request(rig)
+    assert "already has a recorded answer" in rig.slack.posts[0]["text"]
+
+
+@pytest.mark.parametrize("extra", [{"subtype": "message_changed"}, {"edited": {"ts": "1"}},
+                                   {"text": "an ordinary reply"}])
+def test_edits_and_ordinary_messages_are_ignored(rig, extra):
+    request(rig, **extra)
+    assert rig.slack.posts == []
+
+
+def test_a_redelivered_request_gets_one_reply(rig):
+    request(rig)
+    request(rig)
+    assert len(rig.slack.posts) == 1
+
+
+# --- approval --------------------------------------------------------------------------------
+
+def test_approval_records_the_proposal_text_through_the_slack_surface(rig):
+    answer = "Exact &lt; text\n  indented"
+    reply = request(rig, answer)
+    click(rig, reply)
+    ((call,),) = [rig.ops.calls]
+    assert call["operation"] == "answer" and call["surface"] == "slack"
+    assert call["login"] == APPROVER
+    assert call["params"] == {"run": "agimaze", "task": "t1", "question_seq": 7,
+                              "text": answer}
+    assert call["operation_id"] == operation_id(CHANNEL, reply["ts"], APPROVER)
+    assert call["context"]["reply_ts"] == reply["ts"]
+    outcome = rig.slack.posts[-1]["text"]
+    assert "Answer recorded in commit aaaaaaaaaaaa, nudge confirmed." in outcome
+    assert "Continuation not yet observed." in outcome
+    (update,) = rig.slack.updates
+    assert update["ts"] == reply["ts"] and shown(update) == answer
+    assert update["blocks"][-1]["type"] == "context"          # the button is gone
+
+
+def test_a_second_click_is_the_same_operation(rig):
+    reply = request(rig)
+    click(rig, reply)
+    click(rig, reply)
+    assert {c["operation_id"] for c in rig.ops.calls} == {
+        operation_id(CHANNEL, reply["ts"], APPROVER)}
+
+
+@pytest.mark.parametrize(("kw", "why"), [
+    ({"user": AUTHOR}, "approver"),
+    ({"team": "T0OTHER01"}, "another Slack workspace"),
+    ({"value": "C0AGIMAZE1-0.0"}, "does not match"),
+])
+def test_an_approval_outside_its_bounds_records_nothing(rig, kw, why):
+    reply = request(rig)
+    click(rig, reply, **kw)
+    assert rig.ops.calls == [] and why in rig.slack.posts[-1]["text"]
+
+
+def test_a_click_on_a_reply_without_a_proposal_is_refused(rig):
+    reply = request(rig)
+    (rig.tmp / "proposals" / "by-reply" / f"{CHANNEL}-{reply['ts']}").unlink()
+    click(rig, reply)
+    assert rig.ops.calls == []
+
+
+def test_a_superseded_proposal_cannot_be_approved(rig):
+    old = request(rig, "first draft", ts="1850000000.000001")
+    new = request(rig, "second draft", ts="1850000000.000002")
+    click(rig, old)
+    assert rig.ops.calls == [] and "newer proposal" in rig.slack.posts[-1]["text"]
+    click(rig, new)
+    assert rig.ops.calls[-1]["params"]["text"] == "second draft"
+
+
+@pytest.mark.parametrize(("context", "why"), [
+    ({"owner": "w-new"}, "worker changed"),
+    ({"latest_question_seq": 8}, "newer question"),
+])
+def test_a_changed_target_between_proposal_and_click_is_refused(rig, context, why):
+    reply = request(rig)
+    rig.ops.context.update(context)
+    click(rig, reply)
+    assert rig.ops.calls == [] and why in rig.slack.posts[-1]["text"]
+
+
+# --- outcomes --------------------------------------------------------------------------------
+
+def test_an_unconfirmed_nudge_gets_the_one_recovery(rig):
+    rig.ops.answer_receipt = {"status": "done", "notes": [NUDGE_NOTE],
+                              "answer_sha": "b" * 40, "message": "done"}
+    reply = request(rig)
+    click(rig, reply)
+    answer_call, nudge_call = rig.ops.calls
+    assert nudge_call["operation"] == "answer_nudge"
+    assert nudge_call["operation_id"] == answer_call["operation_id"] + ".recovery"
+    assert nudge_call["params"]["answer_operation"] == answer_call["operation_id"]
+    outcome = rig.slack.posts[-1]["text"]
+    assert "nudge unconfirmed" in outcome and "recovery nudge was sent and confirmed" in outcome
+
+
+@pytest.mark.parametrize(("receipt", "says", "recorded"), [
+    ({"status": "refused", "message": "a newer question"}, "Refused: a newer question", False),
+    ({"status": "failed", "message": "no window", "answer_sha": "c" * 40, "commands": []},
+     "nudge impossible", True),
+    ({"status": "failed", "message": "push failed", "commands": [{"stdout": "", "stderr": ""}]},
+     "nothing recorded", False),
+    ({"status": "unknown", "message": "check the hub"}, "Outcome unknown", False),
+])
+def test_each_outcome_is_reported_once(rig, receipt, says, recorded):
+    rig.ops.answer_receipt = receipt
+    reply = request(rig)
+    click(rig, reply)
+    outcome = rig.slack.posts[-1]["text"]
+    assert says in outcome
+    assert ("Continuation not yet observed" in outcome) is recorded
+
+
+def test_a_held_operation_is_sent_again_after_a_restart(rig):
+    reply = request(rig)
+    rig.ops.operate = None  # type: ignore[assignment]   # the service is down mid-approval
+    with pytest.raises(TypeError):
+        click(rig, reply)
+    held = list((rig.tmp / "pending").glob("*.json"))
+    assert len(held) == 1
+    del rig.ops.operate                                   # back up
+    assert rig.recover() == 1
+    assert rig.ops.calls[-1]["operation_id"] == operation_id(CHANNEL, reply["ts"], APPROVER)
+    assert list((rig.tmp / "pending").glob("*.json")) == []
