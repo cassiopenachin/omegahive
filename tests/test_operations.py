@@ -261,14 +261,26 @@ def test_a_failed_answer_that_wrote_nothing_leaves_the_question_open(rig, stderr
     assert rig.ops.execute("answer", "op-retry", "cli", ANSWER)["status"] == "done"
 
 
-def test_an_answer_that_timed_out_still_blocks_a_second(rig):
+def test_an_answer_that_timed_out_blocks_a_second_only_if_it_left_a_commit(rig):
+    """Killed mid-run, it may have committed before the kill: the commit decides."""
     runner = rig.ops.runner
     rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
                                                  "exit_status": -9, "timed_out": True,
                                                  "stdout": "", "stderr": ""}
     rig.ops.execute("answer", "op-slow", "cli", ANSWER)
     rig.ops.runner = runner
+    _commit_answer(rig, "op-slow")
     assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "refused"
+
+
+def test_an_answer_that_timed_out_without_a_trace_does_not_block(rig):
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": -9, "timed_out": True,
+                                                 "stdout": "", "stderr": ""}
+    rig.ops.execute("answer", "op-slow", "cli", ANSWER)
+    rig.ops.runner = runner
+    assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "done"
 
 
 def test_an_answer_committed_but_not_pushed_still_blocks_a_second(rig):
@@ -279,6 +291,101 @@ def test_an_answer_committed_but_not_pushed_still_blocks_a_second(rig):
     rig.ops.execute("answer", "op-local", "cli", ANSWER)
     rig.ops.runner = runner
     assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "refused"
+
+
+# --- reconciling an answer whose outcome the receipt cannot tell (disposition, correction) --
+# Under the task lock, a receipt left "running" belongs to a process that died. Whether its
+# answer landed is decided by the answer commit (Operation: trailer) on the hub, then by the
+# operator workspace, never by the absence of the spine event alone.
+
+ORDER = "projects/p/orders/2026-10-01-t1.md"
+
+
+def _stale(rig, op_id, status="running", stdout=""):
+    receipts = Path(rig.deployment["receipts_dir"])
+    receipts.mkdir(parents=True, exist_ok=True)
+    request = {"operation": "answer", "surface": "cli",
+               "params": {k: ANSWER[k] for k in sorted(ANSWER)}}
+    commands = [] if status == "running" else [
+        {"argv": ["hive-answer"], "exit_status": 1, "timed_out": False, "stdout": stdout,
+         "stderr": "hive: something failed\n"}]
+    (receipts / f"{op_id}.json").write_text(json.dumps(
+        {"operation_id": op_id, "request": request, "run": RUN, "task": "t1",
+         "status": status, "commands": commands, "notes": []}))
+
+
+def _commit_answer(rig, op_id, push=True):
+    ws = Path(rig.deployment["operator_workspace"])
+    with open(ws / ORDER, "a") as handle:
+        handle.write("\n## Answers\n- 2026-12-09 — use X\n")
+    git = ["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "commit", "-qam",
+                    f"answer: t1\n\nOperation: {op_id}\nQuestion: 11"], check=True)
+    if push:
+        subprocess.run([*git, "push", "-q", rig.deployment["workspace_hub"], "main"],
+                       check=True, capture_output=True)
+
+
+def hive_answers(rig):
+    return [a for a in argvs(rig) if a[0].endswith("hive-answer")]
+
+
+def test_a_crashed_answer_whose_commit_is_on_the_hub_is_recorded(rig):
+    _stale(rig, "op-crash")
+    _commit_answer(rig, "op-crash")
+    receipt = rig.ops.execute("answer", "op-crash", "cli", ANSWER)
+    assert receipt["status"] == "done", receipt
+    assert receipt["reconciled"] == "recorded"
+    assert any("answer event" in note for note in receipt["notes"])   # emission missing
+    assert hive_answers(rig) == []
+    other = rig.ops.execute("answer", "op-other", "cli", ANSWER)
+    assert other["status"] == "refused"
+
+
+def test_a_crashed_answer_that_wrote_nothing_runs_again_under_its_own_id(rig):
+    _stale(rig, "op-crash")
+    receipt = rig.ops.execute("answer", "op-crash", "cli", ANSWER)
+    assert receipt["status"] == "done", receipt
+    assert hive_answers(rig) == [["/opt/hive/scripts/hive-answer", "t1", "use X"]]
+
+
+def test_a_local_commit_not_on_the_hub_is_unknown_and_holds_the_guard(rig):
+    _stale(rig, "op-crash")
+    _commit_answer(rig, "op-crash", push=False)
+    receipt = rig.ops.execute("answer", "op-crash", "cli", ANSWER)
+    assert receipt["status"] == "unknown", receipt
+    assert "not on the hub" in receipt["message"]
+    assert rig.ops.execute("answer", "op-other", "cli", ANSWER)["status"] == "refused"
+    assert hive_answers(rig) == []
+
+
+def test_an_uncommitted_edit_to_the_order_is_unknown(rig):
+    _stale(rig, "op-crash")
+    ws = Path(rig.deployment["operator_workspace"])
+    with open(ws / ORDER, "a") as handle:
+        handle.write("\n## Answers\n- 2026-12-09 — half written\n")
+    receipt = rig.ops.execute("answer", "op-crash", "cli", ANSWER)
+    assert receipt["status"] == "unknown" and "uncommitted" in receipt["message"]
+    assert hive_answers(rig) == []
+
+
+def test_a_failed_answer_with_no_trace_may_run_again_under_its_own_id(rig):
+    _stale(rig, "op-fail", status="failed")
+    receipt = rig.ops.execute("answer", "op-fail", "cli", ANSWER)
+    assert receipt["status"] == "done", receipt
+    assert len(hive_answers(rig)) == 1
+
+
+def test_another_operations_stale_receipt_with_no_trace_does_not_block(rig):
+    _stale(rig, "op-dead")
+    assert rig.ops.execute("answer", "op-new", "cli", ANSWER)["status"] == "done"
+
+
+def test_a_done_answer_replays_its_receipt_without_reconciling(rig):
+    first = rig.ops.execute("answer", "op-ok", "cli", ANSWER)
+    again = rig.ops.execute("answer", "op-ok", "cli", ANSWER)
+    assert again["replayed"] is True and again["status"] == first["status"] == "done"
+    assert len(hive_answers(rig)) == 1
 
 
 def test_a_refused_answer_leaves_the_question_open(rig):

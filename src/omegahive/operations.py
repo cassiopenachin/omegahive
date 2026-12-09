@@ -72,21 +72,25 @@ class Refused(Exception):
 _ANSWER_LANDED = ("hive-answer: appended to ", "answer committed locally")
 
 
+def _says_landed(receipt: Mapping[str, Any]) -> bool:
+    said = " ".join(f"{c.get('stdout', '')} {c.get('stderr', '')}"
+                    for c in receipt.get("commands") or [])
+    return any(marker in said for marker in _ANSWER_LANDED)
+
+
 def _may_have_answered(receipt: Mapping[str, Any]) -> bool:
     """Whether an earlier answer operation may have recorded its answer. Done: yes. Still
-    running, or left running by a crash: unknown, so yes. Failed: only if hive-answer said
+    running, left running by a crash, or settled as unknown: yes. Failed: only if hive-answer said
     the answer reached a commit, or if it timed out; a failure before that (a refusal, a git
     error, a newer question) wrote nothing and leaves the question open. Refused: no."""
     status = receipt.get("status")
-    if status in ("done", "running"):
+    if status in ("done", "running", "unknown"):
         return True
     if status != "failed":
         return False
     if any(c.get("timed_out") for c in receipt.get("commands") or []):
         return True          # killed mid-run: the answer may have landed before the kill
-    said = " ".join(f"{c.get('stdout', '')} {c.get('stderr', '')}"
-                    for c in receipt.get("commands") or [])
-    return any(marker in said for marker in _ANSWER_LANDED)
+    return _says_landed(receipt)
 
 
 # What the Slack approval executor may request. Nothing else, whatever its parameters.
@@ -178,8 +182,17 @@ class Operations:
         run, task = self._target(operation, params)
         with self._lock(f"task.{run}.{task}"), self._launch_lock(operation):
             replay = self._replay(operation_id, request)
+            rerun = False
             if replay is not None:
-                return replay
+                if operation != "answer" or replay.get("status") not in ("running", "failed"):
+                    return replay
+                # Holding the task lock, a "running" receipt is a dead process's. Decide
+                # from the evidence whether its answer landed; only proof that nothing was
+                # written lets the same operation run again.
+                trace = self._answer_trace(run, task, operation_id, replay)
+                if trace[0] != "absent":
+                    return self._settle(operation_id, replay, trace)
+                rerun = True
             receipt: dict[str, Any] = {
                 "operation_id": operation_id, "request": request, "run": run, "task": task,
                 "actor": self.d["operator_actor"], "started_at": _now(), "commands": [],
@@ -187,11 +200,16 @@ class Operations:
             }
             path = self.receipts / f"{operation_id}.json"
             self.receipts.mkdir(parents=True, exist_ok=True)
-            try:
-                with open(path, "x") as handle:   # the id is now taken, for any content
-                    json.dump({**receipt, "status": "running"}, handle)
-            except FileExistsError:               # taken meanwhile, under another task's lock
-                return self._replay(operation_id, request) or {}
+            if rerun:
+                receipt["notes"].append("an earlier run of this operation left no trace of "
+                                        "an answer; it ran again")
+                path.write_text(json.dumps({**receipt, "status": "running"}))
+            else:
+                try:
+                    with open(path, "x") as handle:   # the id is now taken, for any content
+                        json.dump({**receipt, "status": "running"}, handle)
+                except FileExistsError:               # taken meanwhile, under another lock
+                    return self._replay(operation_id, request) or {}
             board = self._board(run)
             receipt["status_before"] = board.get(task, {}).get("status")
             try:
@@ -442,13 +460,93 @@ class Operations:
                 continue
             request = other.get("request") or {}
             asked = request.get("params") or {}
-            if request.get("operation") == "answer" and _may_have_answered(other) \
-                    and (asked.get("run"), asked.get("task"), asked.get("question_seq")) \
-                    == (run, task, question_seq):
-                raise Refused(f"question {question_seq} already has a recorded answer "
-                              f"(operation {path.stem}, {other.get('status')}); a question "
-                              "takes one answer. Check the order's '## Answers' before "
-                              "doing anything by hand")
+            if request.get("operation") != "answer" or not _may_have_answered(other) \
+                    or (asked.get("run"), asked.get("task"), asked.get("question_seq")) \
+                    != (run, task, question_seq):
+                continue
+            if other.get("status") != "done":
+                kind, detail = self._answer_trace(run, task, path.stem, other)
+                if kind == "absent":
+                    continue        # a dead or failed operation that wrote nothing
+                if kind != "recorded":
+                    raise Refused(f"question {question_seq} may already have an answer "
+                                  f"(operation {path.stem}: {detail}); nothing is answered "
+                                  "again until that is settled")
+            raise Refused(f"question {question_seq} already has a recorded answer "
+                          f"(operation {path.stem}, {other.get('status')}); a question "
+                          "takes one answer. Check the order's '## Answers' before "
+                          "doing anything by hand")
+
+    def _answer_trace(self, run: str, task: str, operation_id: str,
+                      receipt: Mapping[str, Any]) -> tuple[str, str]:
+        """Whether an answer operation's answer landed, from the evidence, in order:
+
+        - ``recorded``: a commit on the hub's main carries its ``Operation:`` trailer;
+        - ``local``: such a commit exists in the operator workspace but not on the hub;
+        - ``dirty``: the order has uncommitted changes in the operator workspace;
+        - ``unreadable``: the hub or the workspace could not be read;
+        - ``conflict``: the receipt says the answer reached a commit, but none is found;
+        - ``absent``: none of the above, which is the only proof nothing was written.
+
+        Called under the task lock, so no operation on the task is still running."""
+        grep = ["-E", f"--grep=^Operation: {re.escape(operation_id)}$", "--format=%H"]
+        on_hub = published.git_read(self.hub, "log", "main", *grep)
+        if on_hub is None:
+            return "unreadable", "the hub's history could not be read"
+        if on_hub.strip():
+            return "recorded", on_hub.split()[0]
+        ws = self.d["operator_workspace"]
+        local = published.git_read(ws, "log", "HEAD", *grep)
+        if local is None:
+            return "unreadable", "the operator workspace's history could not be read"
+        if local.strip():
+            return "local", (f"commit {local.split()[0][:12]} is in the operator workspace "
+                             "but not on the hub")
+        order = self._order_path(run, task)
+        dirty = published.git_read(ws, "status", "--porcelain", "--", order) if order else ""
+        if dirty is None:
+            return "unreadable", "the operator workspace's status could not be read"
+        if dirty.strip():
+            return "dirty", f"{order} has uncommitted changes in the operator workspace"
+        if _says_landed(receipt):
+            return "conflict", ("its receipt says the answer reached a commit, but no "
+                                "commit names it")
+        return "absent", "no commit, local commit or uncommitted change names it"
+
+    def _settle(self, operation_id: str, previous: Mapping[str, Any],
+                trace: tuple[str, str]) -> dict[str, Any]:
+        """Record what the evidence decided about an earlier answer operation."""
+        kind, detail = trace
+        settled = dict(previous)
+        settled["notes"] = list(previous.get("notes") or [])
+        if kind == "recorded":
+            settled.update(status="done", reconciled="recorded",
+                           message=f"answer recorded in commit {detail}")
+            seq = (previous.get("request") or {}).get("params", {}).get("question_seq")
+            if not any(e.event_type == "task.reported" and e.payload.get("kind") == "answer"
+                       and e.payload.get("question_seq") == seq
+                       for e in self._events(previous["run"], previous["task"])):
+                settled["notes"].append("the answer is committed but its answer event is "
+                                        "missing from the spine; nothing was answered again")
+        else:
+            settled.update(status="unknown", reconciled=kind,
+                           message=f"whether the answer landed is unknown: {detail}. Nothing "
+                                   "is answered again until that is settled; asking again "
+                                   "repeats this check")
+        settled["reconciled_at"] = _now()
+        path = self.receipts / f"{operation_id}.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(settled, indent=2))
+        tmp.replace(path)
+        return {**settled, "replayed": True}
+
+    def _order_path(self, run: str, task: str) -> str | None:
+        project = self._project_for_run(run)
+        root = Path(self.d["operator_workspace"])
+        for path in sorted((root / "projects" / project / "orders").glob("*.md")):
+            if published.task_of(path.stem) == task:
+                return str(path.relative_to(root))
+        return None
 
     def _prepare_resume(self, run: str, task: str, params: Mapping[str, Any], board: Board,
                    receipt: dict[str, Any]) -> list[list[str]]:
