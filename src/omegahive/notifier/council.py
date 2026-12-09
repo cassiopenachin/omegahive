@@ -104,6 +104,7 @@ class CouncilRouter:
         self._threads: dict[str, dict[str, str]] = dict(state.get("threads") or {})
         self._results: dict[str, list[str]] = dict(state.get("results") or {})
         self._reported_unmapped: set[str] = set(state.get("unmapped") or [])
+        self._faulted: dict[str, str] = dict(state.get("faulted") or {})
 
     # --- the loop ------------------------------------------------------------------------
 
@@ -147,8 +148,10 @@ class CouncilRouter:
                     history = list(self._reader.read(run_id, None, None).events)
                 self._deliver(run_id, event, history)
                 handled += 1
-            self._runs[run_id] = {"cursor": event.seq, "generation": view.generation}
-            self._save()
+                # Saved per delivered trigger: a transient failure on the next one retries
+                # from here, never re-sending this one.
+                self._runs[run_id] = {"cursor": event.seq, "generation": view.generation}
+                self._save()
         self._runs[run_id] = {"cursor": view.cursor, "generation": view.generation}
         self._save()
         return handled
@@ -157,16 +160,24 @@ class CouncilRouter:
         rc = self._runs.get(f"unmapped:{run_id}")
         if rc is None:
             view = self._reader.read(run_id, None, None)
-            self._runs[f"unmapped:{run_id}"] = {"cursor": view.cursor}
+            self._runs[f"unmapped:{run_id}"] = {"cursor": view.cursor,
+                                                "generation": view.generation}
             self._save()
             return
-        view = self._reader.read(run_id, rc.get("cursor"), None)
+        view = self._reader.read(run_id, rc.get("cursor"), rc.get("generation"))
+        if view.generation_mismatch:
+            view = self._reader.read(run_id, None, None)
+            self._runs[f"unmapped:{run_id}"] = {"cursor": view.cursor,
+                                                "generation": view.generation}
+            self._save()
+            return
         if any(self._is_trigger(e) for e in view.events):
             self._fault(f"run `{_mrkdwn_escape(run_id)}` has worker attention but no council "
                         "mapping in deployment.json, so no council seat was told. Its "
                         "private notifications are unaffected.")
             self._reported_unmapped.add(run_id)
-        self._runs[f"unmapped:{run_id}"] = {"cursor": view.cursor}
+        self._runs[f"unmapped:{run_id}"] = {"cursor": view.cursor,
+                                            "generation": view.generation}
         self._save()
 
     @staticmethod
@@ -189,13 +200,23 @@ class CouncilRouter:
             text = f"<@{entry['author']}> {text}"
         try:
             self._reply(run_id, e.task_id or "", text)
+            if self._faulted.pop(run_id, None) is not None:
+                self._save()
         except SlackError as exc:
             if not exc.permanent:
                 raise
-            self._fault(f"could not post to the council channel for `{_mrkdwn_escape(run_id)}`"
+            code = exc.code or "error"
+            if self._faulted.get(run_id) == code:
+                log.warning("council: %s/%s event %s not posted (%s, already reported)",
+                            run_id, e.task_id, e.seq, code)
+            else:
+                self._faulted[run_id] = code
+                self._save()
+                self._fault(f"could not post to the council channel for `{_mrkdwn_escape(run_id)}`"
                         f" · `{_mrkdwn_escape(e.task_id or '')}` (event {e.seq}): "
                         f"{_mrkdwn_escape(str(exc))}. The seat was not told; the private "
-                        "notification stands.")
+                        "notification stands. Further failures of this kind for this run "
+                        "are logged, not posted, until a council post succeeds again.")
         # Delivered, or permanently undeliverable and reported: either way the ref is
         # handled. A transient failure raised above, so the retry still sees it as new.
         if self._pending_results is not None:
@@ -222,6 +243,10 @@ class CouncilRouter:
             return f"⛔ *Blocked* (no open question): {reason}{tail}", True
         refs = [str(r.get("ref")) for r in (e.payload.get("artifact_refs") or [])
                 if isinstance(r, dict) and r.get("ref")]
+        if not refs:
+            return (f"📄 *Result submitted* by {who} with no report reference (event "
+                    f"{e.seq}), ready for council review. This is a submission, not an "
+                    "acceptance.", True)
         key = f"{run_id}/{e.task_id}"
         seen = self._results.get(key, [])
         new = [r for r in refs if not any(_same_commit(r, s) for s in seen)]
@@ -237,13 +262,17 @@ class CouncilRouter:
     def _unanswered_question(block: Event, history: list[Event]) -> int | None:
         before = [h for h in history if h.task_id == block.task_id
                   and (h.seq or 0) < (block.seq or 0)]
-        asked = [h.seq for h in before if h.event_type == "question.asked"]
+        asked = [h.seq or 0 for h in before if h.event_type == "question.asked"]
         if not asked:
             return None
-        latest = asked[-1]
+        latest = max(asked)
         for h in before:
-            if h.event_type == "task.reported" and h.payload.get("kind") == "answer" \
-                    and h.payload.get("question_seq") == latest:
+            if h.event_type != "task.reported" or h.payload.get("kind") != "answer":
+                continue
+            named = h.payload.get("question_seq")
+            # An answer recorded without its question (hive-answer could not read the
+            # spine) answers the newest question asked before it.
+            if named == latest or (named is None and (h.seq or 0) > latest):
                 return None
         return latest
 
@@ -298,7 +327,7 @@ class CouncilRouter:
     def _save(self) -> None:
         self._store.save_council({
             "runs": self._runs, "threads": self._threads, "results": self._results,
-            "unmapped": sorted(self._reported_unmapped),
+            "unmapped": sorted(self._reported_unmapped), "faulted": self._faulted,
         })
 
 

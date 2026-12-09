@@ -220,8 +220,9 @@ def test_a_second_operation_cannot_answer_the_same_question(rig, exit_status):
     and exit 1 can follow a recorded answer, so any earlier answer operation that ran
     blocks a second one, whatever its exit."""
     runner = rig.ops.runner
+    landed = "hive-answer: appended to projects/p/orders/2026-10-01-t1.md and pushed (abc)\n"
     rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
-                                                 "exit_status": exit_status}
+                                                 "exit_status": exit_status, "stdout": landed}
     rig.ops.execute("answer", "op-first", "cli", ANSWER)
     rig.ops.runner = runner
     receipt = rig.ops.execute("answer", "op-other", "web",
@@ -243,6 +244,41 @@ def test_only_an_answer_names_a_question(rig):
     rig.ops.execute("resume", "op-r", "cli", {"run": RUN, "task": "t1", "reason": "poke"})
     ((argv, env),) = rig.calls
     assert "HIVE_QUESTION_SEQ" not in env
+
+
+@pytest.mark.parametrize("stderr", [
+    "hive: this answer was checked against question 11, but the task's latest question is "
+    "unknown; nothing was written\n",
+    "hive: git commit failed for projects/p/orders/2026-10-01-t1.md\n",
+])
+def test_a_failed_answer_that_wrote_nothing_leaves_the_question_open(rig, stderr):
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": 1, "stdout": "",
+                                                 "stderr": stderr}
+    assert rig.ops.execute("answer", "op-nowrite", "cli", ANSWER)["status"] == "failed"
+    rig.ops.runner = runner
+    assert rig.ops.execute("answer", "op-retry", "cli", ANSWER)["status"] == "done"
+
+
+def test_an_answer_that_timed_out_still_blocks_a_second(rig):
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": -9, "timed_out": True,
+                                                 "stdout": "", "stderr": ""}
+    rig.ops.execute("answer", "op-slow", "cli", ANSWER)
+    rig.ops.runner = runner
+    assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "refused"
+
+
+def test_an_answer_committed_but_not_pushed_still_blocks_a_second(rig):
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {
+        **runner(argv, env, timeout), "exit_status": 1, "stdout": "",
+        "stderr": "hive: push failed for /ws; answer committed locally but not on the hub\n"}
+    rig.ops.execute("answer", "op-local", "cli", ANSWER)
+    rig.ops.runner = runner
+    assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "refused"
 
 
 def test_a_refused_answer_leaves_the_question_open(rig):

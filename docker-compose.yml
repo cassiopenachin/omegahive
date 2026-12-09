@@ -323,8 +323,16 @@ services:
       # instance is denied read/write to the previous one's state file (restart breaks).
       - omegahive-notifier:/var/lib/omegahive/notifier:z   # persisted per-run read cursors
       # The host's deployment policy, read-only (the council map). The file must exist on
-      # the host; an empty object `{}` is a valid policy with no council routing.
-      - ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}:/etc/omegahive/deployment.json:ro,z
+      # the host; an empty object `{}` is a valid policy with no council routing. Long
+      # form so a missing file fails `up` loudly instead of Docker creating a DIRECTORY at
+      # that path, which would break every host tool that reads the policy.
+      - type: bind
+        source: ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}
+        target: /etc/omegahive/deployment.json
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z
 
   # Containerized backup: pg_dump of the log store from the pinned postgres image
   # (deployment spec §4/§5). `profiles: [ops]` keeps it out of a plain `up`; the

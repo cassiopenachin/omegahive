@@ -396,3 +396,40 @@ def test_a_council_failure_does_not_stop_the_loop(tmp_path, caplog):
         _service(tmp_path, council).run(0, stop=lambda: next(ticks))
     assert council.calls == 2
     assert "council routing deferred" in caplog.text
+
+
+# --- review fixes ----------------------------------------------------------------------------
+
+def test_a_channel_fault_is_reported_once_until_the_channel_works_again(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    err = {"ok": False, "error": "not_in_channel"}
+    spine.add(question(1), blocked(2))
+    slack.replies = [err, None, err]     # root fails, the fault posts, the next root fails
+    r.poll_once()
+    assert len(slack.to(NOTIFY)) == 1 and slack.replies == []
+    spine.add(question(3, "fixed now?"))
+    r.poll_once()                        # the bot was invited: posts go through again
+    spine.add(question(4, task="t2"))
+    slack.replies = [err, None]
+    r.poll_once()
+    assert len(slack.to(NOTIFY)) == 2
+
+
+def test_an_answer_without_its_question_seq_still_answers_the_question_before_it(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    no_seq = _ev(2, "task.reported", {"kind": "answer", "ref": "o.md@x"},
+                 role="human", actor="operator")
+    spine.add(question(1), no_seq, _ev(3, "task.unblocked", {}), blocked(4))
+    r.poll_once()
+    assert slack.to("C0AGIMAZE1")[-1]["text"].startswith("<@U0FABLE001>")
+
+
+def test_a_result_with_no_report_reference_is_still_a_submission(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    spine.add(_ev(1, "task.result_posted", {"artifact_refs": []}))
+    r.poll_once()
+    text = slack.to("C0AGIMAZE1")[-1]["text"]
+    assert text.startswith("<@U0FABLE001>") and "no report reference" in text

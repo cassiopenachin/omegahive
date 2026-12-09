@@ -67,6 +67,28 @@ class Refused(Exception):
     """The operation was not run; the message says why, for the human, verbatim."""
 
 
+# hive-answer's own words for "the answer is in a commit": printed after the push, or in
+# the refusal when the push failed after a local commit (a retry would push both lines).
+_ANSWER_LANDED = ("hive-answer: appended to ", "answer committed locally")
+
+
+def _may_have_answered(receipt: Mapping[str, Any]) -> bool:
+    """Whether an earlier answer operation may have recorded its answer. Done: yes. Still
+    running, or left running by a crash: unknown, so yes. Failed: only if hive-answer said
+    the answer reached a commit, or if it timed out; a failure before that (a refusal, a git
+    error, a newer question) wrote nothing and leaves the question open. Refused: no."""
+    status = receipt.get("status")
+    if status in ("done", "running"):
+        return True
+    if status != "failed":
+        return False
+    if any(c.get("timed_out") for c in receipt.get("commands") or []):
+        return True          # killed mid-run: the answer may have landed before the kill
+    said = " ".join(f"{c.get('stdout', '')} {c.get('stderr', '')}"
+                    for c in receipt.get("commands") or [])
+    return any(marker in said for marker in _ANSWER_LANDED)
+
+
 # What the Slack approval executor may request. Nothing else, whatever its parameters.
 SLACK_OPERATIONS = frozenset({"answer"})
 
@@ -390,7 +412,8 @@ class Operations:
         an earlier answer receipt for the same question. The receipt counts whatever its
         status except refused, because the spine emit in hive-answer is not fatal and an
         exit 1 can follow an answer already committed and pushed. Replay of the original
-        operation never reaches here; it returns its receipt first."""
+        operation never reaches here; it returns its receipt first. See _may_have_answered
+        for which earlier receipts count."""
         for e in self._events(run, task):
             if e.event_type == "task.reported" and e.payload.get("kind") == "answer" \
                     and e.payload.get("question_seq") == question_seq:
@@ -405,7 +428,7 @@ class Operations:
                 continue
             request = other.get("request") or {}
             asked = request.get("params") or {}
-            if request.get("operation") == "answer" and other.get("status") != "refused" \
+            if request.get("operation") == "answer" and _may_have_answered(other) \
                     and (asked.get("run"), asked.get("task"), asked.get("question_seq")) \
                     == (run, task, question_seq):
                 raise Refused(f"question {question_seq} already has a recorded answer "
