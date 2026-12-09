@@ -152,7 +152,9 @@ class TaskBlocked(BaseModel):
 
 
 class TaskUnblocked(BaseModel):
-    pass
+    # The question whose answer the worker consumed, when the answer nudge asked for it.
+    # Optional: older workers and unblocks that answer no question carry none.
+    question_seq: int | None = None
 
 
 class TaskResultPosted(BaseModel):

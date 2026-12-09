@@ -143,7 +143,11 @@ class CouncilRouter:
         history: list[Event] | None = None
         handled = 0
         for event in sorted(view.events, key=lambda e: e.seq or 0):
-            if self._is_trigger(event):
+            if event.event_type == "task.unblocked" and event.task_id:
+                if history is None:
+                    history = list(self._reader.read(run_id, None, None).events)
+                self._relay_unblock(run_id, event, history)
+            elif self._is_trigger(event):
                 if history is None:
                     history = list(self._reader.read(run_id, None, None).events)
                 self._deliver(run_id, event, history)
@@ -257,6 +261,34 @@ class CouncilRouter:
         revised = " (revised)" if seen else ""
         return (f"📄 *Result submitted{revised}*, ready for council review: {listed}. "
                 "This is a submission, not an acceptance.", True)
+
+    def _relay_unblock(self, run_id: str, e: Event, history: list[Event]) -> None:
+        """Continuation evidence, posted only when it is tied to an answered question: the
+        unblock names the question, that question has a recorded answer, and the worker
+        that unblocked is the worker that asked (worker IDs are never reused, so this is
+        the same execution). Anything else is not credited and posts nothing; the thread
+        then still reads "continuation not yet observed"."""
+        seq = e.payload.get("question_seq")
+        thread = self._threads.get(f"{run_id}/{e.task_id}")
+        if not isinstance(seq, int) or thread is None:
+            return
+        before = [h for h in history if h.task_id == e.task_id and (h.seq or 0) < (e.seq or 0)]
+        asked = next((h for h in before if h.seq == seq and h.event_type == "question.asked"),
+                     None)
+        answer = any(h.event_type == "task.reported" and h.payload.get("kind") == "answer"
+                     and h.payload.get("question_seq") == seq for h in before)
+        if asked is None or not answer or asked.actor.id != e.actor.id:
+            return
+        text = (f"▶ {_mrkdwn_escape(e.actor.id)} took up the answer to question {seq} and "
+                f"continued (event {e.seq}). This shows the handoff worked, not that the "
+                "task is done.")
+        try:
+            self._client.post(text, thread_ts=thread["ts"], channel=thread["channel"])
+        except SlackError as exc:
+            if not exc.permanent:
+                raise
+            log.warning("council: continuation for %s/%s not posted: %s",
+                        run_id, e.task_id, exc)
 
     @staticmethod
     def _unanswered_question(block: Event, history: list[Event]) -> int | None:

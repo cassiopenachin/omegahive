@@ -433,3 +433,70 @@ def test_a_result_with_no_report_reference_is_still_a_submission(tmp_path):
     r.poll_once()
     text = slack.to("C0AGIMAZE1")[-1]["text"]
     assert text.startswith("<@U0FABLE001>") and "no report reference" in text
+
+
+# --- continuation evidence: a correlated task.unblocked (disposition C2) ---------------------
+
+def unblocked(seq, payload=None, actor="sess-t1-1209", **kw):
+    return _ev(seq, "task.unblocked", payload if payload is not None else {}, actor=actor, **kw)
+
+
+def test_the_unblock_payload_keeps_its_question():
+    from omegahive.events.types import PAYLOADS
+    model = PAYLOADS["task.unblocked"]
+    assert model(question_seq=7).model_dump(mode="json") == {"question_seq": 7}
+    assert model().model_dump(mode="json") == {"question_seq": None}
+
+
+def _answered_question(r, spine):
+    spine.add(question(1))
+    r.poll_once()
+    spine.add(answered(2, 1))
+    r.poll_once()
+
+
+def test_an_unblock_naming_the_answered_question_is_relayed_as_continuation(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    _answered_question(r, spine)
+    spine.add(unblocked(3, {"question_seq": 1}))
+    r.poll_once()
+    last = slack.to("C0AGIMAZE1")[-1]
+    assert "continued" in last["text"] and "question 1" in last["text"]
+    assert last["thread_ts"] == "1800000000.000001" and "<@" not in last["text"]
+
+
+@pytest.mark.parametrize("unblock", [
+    unblocked(3),                                            # no question named
+    unblocked(3, {"question_seq": 9}),                       # another question
+    unblocked(3, {"question_seq": 1}, actor="sess-t1-new"),  # another worker
+])
+def test_an_uncorrelated_unblock_is_not_credited(tmp_path, unblock):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    _answered_question(r, spine)
+    before = len(slack.requests)
+    spine.add(unblock)
+    r.poll_once()
+    assert len(slack.requests) == before
+
+
+def test_an_unblock_before_any_answer_is_not_credited(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    spine.add(question(1))
+    r.poll_once()
+    before = len(slack.requests)
+    spine.add(unblocked(2, {"question_seq": 1}))
+    r.poll_once()
+    assert len(slack.requests) == before
+
+
+def test_an_unblock_is_not_worker_attention_for_an_unmapped_run(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    r.watch_unmapped(["plnbench"])
+    r.poll_once()
+    spine.add(unblocked(1, {"question_seq": 1}, run="plnbench"))
+    r.poll_once()
+    assert slack.to(NOTIFY) == []
