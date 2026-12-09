@@ -1502,15 +1502,14 @@ git -C "$WS" branch -D --quiet sha-unreachable
 expect_fail_msg "sha-answer: refuses a commit not reachable from the hub's main" "not reachable" \
   "$SCRIPT_DIR/hive-answer" "$SHATASK" --sha "$UNREACH_SHA"
 
-# mixed commit: touches the order AND an unrelated file in the same commit.
-echo "unrelated scratch content" > "$WS/scratch-unrelated.txt"
-printf -- '\n- mixed commit attempt\n' >> "$WS/$SHAORDER"
+# order untouched: a commit that changes only another file answers nothing.
+echo "an answer in the wrong place" > "$WS/scratch-unrelated.txt"
 git -C "$WS" add -A
-git -C "$WS" commit --quiet -m "answer: $SHATASK (mixed)"
+git -C "$WS" commit --quiet -m "answer: $SHATASK (order untouched)"
 git -C "$WS" push --quiet origin HEAD:main
-MIXED_SHA=$(git -C "$WS" rev-parse HEAD)
-expect_fail_msg "sha-answer: refuses a commit touching more than the target order" "more than the target order" \
-  "$SCRIPT_DIR/hive-answer" "$SHATASK" --sha "$MIXED_SHA"
+UNTOUCHED_SHA=$(git -C "$WS" rev-parse HEAD)
+expect_fail_msg "sha-answer: refuses a commit that does not change the target order" "does not change the target order" \
+  "$SCRIPT_DIR/hive-answer" "$SHATASK" --sha "$UNTOUCHED_SHA"
 
 # merge commit: an actual two-parent commit whose diff touches the order.
 git -C "$WS" checkout --quiet -b sha-merge-src

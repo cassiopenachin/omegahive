@@ -874,6 +874,48 @@ def test_a_long_answer_landed_by_sha_is_verified_and_nudged(deployment):
     assert f"an answer landed in commit {sha}" in received.read_text()
 
 
+def _land(ops, files: dict, message: str) -> str:
+    for rel, text in files.items():
+        path = ops / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        git(ops, "add", rel)
+    git(ops, "commit", "--quiet", "-m", message)
+    git(ops, "push", "--quiet", "origin", "HEAD:main")
+    return git(ops, "rev-parse", "HEAD").stdout.strip()
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is the transport under test")
+def test_an_answer_by_sha_may_land_beside_the_council_files_it_came_with(deployment):
+    """A council check-in lands its answer together with the seats' answer and review
+    files. The worker reads only the order, and the order's own diff is what is checked,
+    so the files beside it are no reason to refuse the nudge."""
+    block_the_worker(deployment)
+    ops = deployment["ops_ws"]
+    received = fake_harness_window(deployment, deployment["tmux_session"])
+    body = (ops / ORDER).read_text().rstrip("\n") + "\n"
+    sibling = ORDER.removesuffix(".md") + "-check-in-review-astra.md"
+    sha = _land(ops, {ORDER: body + "\n## Answers\n- go with event time\n",
+                      sibling: "review of the answer\n"}, "answer: with council files")
+
+    proc = run_answer(deployment, "--sha", sha)
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout}{proc.stderr}"
+    assert f"an answer landed in commit {sha}" in received.read_text()
+
+
+def test_an_answer_by_sha_must_change_the_order(deployment):
+    """With other files allowed, a commit that leaves the order alone would pass every
+    check on the order's diff while answering nothing."""
+    block_the_worker(deployment)
+    ops = deployment["ops_ws"]
+    sibling = ORDER.removesuffix(".md") + "-check-in-answer-fable.md"
+    sha = _land(ops, {sibling: "an answer in the wrong place\n"}, "answer: not in the order")
+
+    proc = run_answer(deployment, "--sha", sha)
+    assert proc.returncode != 0
+    assert "does not change the target order" in proc.stderr
+
+
 def test_resume_only_without_a_reason_refuses(deployment):
     block_the_worker(deployment)
     proc = run_answer(deployment, "--resume-only")
