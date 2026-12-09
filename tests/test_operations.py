@@ -325,11 +325,29 @@ def test_exit_3_from_any_other_script_is_still_a_failure(rig):
     assert receipt["status"] == "failed", receipt
 
 
-def test_a_multiline_answer_is_refused_and_names_the_long_form(rig):
+def test_a_multiline_answer_goes_through_a_file_exactly(rig, tmp_path):
+    text = "  Use X.\n\n```\na < b && c\n```\n"
     receipt = rig.ops.execute("answer", "op-a3", "cli",
-                              {"run": RUN, "task": "t1", "question_seq": 11, "text": "a\nb"})
-    assert receipt["status"] == "refused"
-    assert "--sha" in receipt["message"]
+                              {"run": RUN, "task": "t1", "question_seq": 11, "text": text})
+    assert receipt["status"] == "done", receipt
+    ((argv, _),) = rig.calls
+    assert argv[:3] == ["/opt/hive/scripts/hive-answer", "t1", "--text-file"]
+    assert Path(argv[3]).read_text() == text.rstrip("\n")   # trailing newlines are not part of it
+    assert Path(argv[3]).parent == tmp_path / "receipts" / "answers"
+
+
+def test_an_oversized_answer_is_refused_before_anything_runs(rig):
+    from omegahive.answer_block import MAX_CHARS
+    receipt = rig.ops.execute("answer", "op-a5", "cli",
+                              {"run": RUN, "task": "t1", "question_seq": 11,
+                               "text": "a\n" + "x" * MAX_CHARS})
+    assert receipt["status"] == "refused" and str(MAX_CHARS) in receipt["message"]
+    assert rig.calls == []
+
+
+def test_a_one_line_answer_keeps_the_argument_form(rig):
+    rig.ops.execute("answer", "op-a6", "cli", ANSWER)
+    assert argvs(rig) == [["/opt/hive/scripts/hive-answer", "t1", "use X"]]
 
 
 # --- resume ---------------------------------------------------------------------------

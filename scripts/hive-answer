@@ -53,6 +53,8 @@ source "$SCRIPT_DIR/hive-common.sh"
 usage() {
   cat >&2 <<'USAGE'
 usage: hive-answer <task> <text...>              append an answer, then nudge the worker
+       hive-answer <task> --text-file <path>     append a multi-line answer from a file,
+                                                 exactly, then nudge the worker
        hive-answer <task> --sha <full-sha>       verify an already-pushed answer, then nudge
        hive-answer <task> --resume-only <reason> nudge a live worker with no answer at all —
                                                  appends nothing, asks for no task.unblocked,
@@ -69,12 +71,18 @@ TASK="$1"; shift
 
 SHA=""
 TEXT=""
+TEXT_FILE=""
 RESUME_ONLY=""
 ANSWER_SHA=""
 if [ "$1" = "--sha" ]; then
   shift
   [ $# -eq 1 ] || usage
   SHA="$1"
+elif [ "$1" = "--text-file" ]; then
+  shift
+  [ $# -eq 1 ] || usage
+  TEXT_FILE="$1"
+  [ -f "$TEXT_FILE" ] && [ -r "$TEXT_FILE" ] || die "--text-file: cannot read '$TEXT_FILE'"
 elif [ "$1" = "--resume-only" ]; then
   shift
   RESUME_ONLY="$*"
@@ -198,13 +206,37 @@ else
   if ! grep -qxF '## Answers' "$FILE"; then
     printf '\n## Answers\n' >> "$FILE"
   fi
-  printf -- '- %s — %s\n' "$TODAY" "$TEXT" >> "$FILE"
+  if [ -n "$TEXT_FILE" ]; then
+    # A multi-line answer: a dated item and the answer in a fenced block, written by the
+    # same module that reads it back, so the order holds exactly the text approved.
+    [ -n "$QUESTION_SEQ" ] || QUESTION_SEQ=$(latest_question_seq) || QUESTION_SEQ=""
+    [ -n "$QUESTION_SEQ" ] \
+      || die "cannot read the task's latest question for the answer's heading; nothing was written"
+    # The entry ends in its closing fence and one blank line; the substitution drops the
+    # trailing newlines, which are put back exactly.
+    ENTRY=$(python3 -I "$OMEGA_DIR/src/omegahive/answer_block.py" format "$TODAY" \
+              "$QUESTION_SEQ" "$TEXT_FILE") \
+      || die "--text-file: the answer could not be formatted; nothing was written"
+    printf '%s\n\n' "$ENTRY" >> "$FILE"
+  else
+    printf -- '- %s — %s\n' "$TODAY" "$TEXT" >> "$FILE"
+  fi
 
   # Commit only the order file (pathspec), so any unrelated staged changes in the
   # operator's workspace clone are never swept into the answer commit. A line was
   # just appended, so an empty commit is impossible — a failure here is a real git
   # error (identity unset, a hook, an index lock), reported as such.
-  git -C "$OPS_WS" commit --quiet -m "answer: $TASK" -- "$REL" \
+  # The trailers name the operation and the question, so whether this answer landed can be
+  # decided later from the hub's history alone (operations.py reconciliation).
+  MESSAGE="answer: $TASK"
+  TRAILERS=""
+  [ -z "${HIVE_DECISION_REF:-}" ] || TRAILERS="Operation: $HIVE_DECISION_REF"
+  [ -z "$QUESTION_SEQ" ] || TRAILERS="${TRAILERS:+$TRAILERS
+}Question: $QUESTION_SEQ"
+  [ -z "$TRAILERS" ] || MESSAGE="$MESSAGE
+
+$TRAILERS"
+  git -C "$OPS_WS" commit --quiet -m "$MESSAGE" -- "$REL" \
     || die "git commit failed for $REL (git identity unset, a commit hook, or an index lock?)"
   if ! git -C "$OPS_WS" push --quiet 2>/dev/null; then
     git -C "$OPS_WS" pull --rebase --quiet || die "push failed and rebase failed; resolve $OPS_WS by hand"

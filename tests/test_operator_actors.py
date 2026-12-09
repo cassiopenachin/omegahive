@@ -307,6 +307,57 @@ def test_an_answer_validated_against_an_older_question_writes_nothing(answer_rig
     assert emits == [] and _answer_head(tmp_path) == before
 
 
+def _order(tmp_path: Path) -> str:
+    return (tmp_path / "ws" / "projects" / "p" / "orders" / "2026-01-01-t1.md").read_text()
+
+
+def _log(tmp_path: Path) -> str:
+    return subprocess.run(["git", "-C", str(tmp_path / "ws"), "log", "-1", "--format=%B"],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def test_a_multiline_answer_lands_exactly_from_a_file(answer_rig, tmp_path):
+    from omegahive.answer_block import parse_entries
+    text = "Use event time.\n\n```sh\nhive x --a '<b>' && echo &lt;\n```\n  indented\n"
+    src = tmp_path / "answer.txt"
+    src.write_text(text)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src),
+                             HIVE_QUESTION_SEQ="5")
+    assert proc.returncode == 0, proc.stderr
+    assert parse_entries(_order(tmp_path)) == [text.rstrip("\n")]
+    assert "answer to question 5:" in _order(tmp_path)
+    (emit,) = emits
+    assert json.loads(emit["payload"])["question_seq"] == 5
+
+
+def test_a_multiline_answer_without_a_named_question_uses_the_latest(answer_rig, tmp_path):
+    src = tmp_path / "answer.txt"
+    src.write_text("two\nlines")
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src))
+    assert proc.returncode == 0, proc.stderr
+    assert "answer to question 5:" in _order(tmp_path)
+
+
+@pytest.mark.parametrize("content", ["", "   \n", None])
+def test_an_empty_or_missing_answer_file_writes_nothing(answer_rig, tmp_path, content):
+    src = tmp_path / "answer.txt"
+    if content is not None:
+        src.write_text(content)
+    before = _answer_head(tmp_path)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src))
+    assert proc.returncode != 0
+    assert emits == [] and _answer_head(tmp_path) == before
+
+
+def test_the_answer_commit_names_its_operation_and_question(answer_rig, tmp_path):
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="5",
+                         **DECIDED)
+    assert proc.returncode == 0, proc.stderr
+    message = _log(tmp_path)
+    assert message.splitlines()[0] == "answer: t1"
+    assert "Operation: op-1" in message and "Question: 5" in message
+
+
 def test_a_decided_answer_carries_both_fields(answer_rig):
     proc, emits = answer_rig("hive-answer", "blocked", "t1", "yes", **DECIDED)
     assert proc.returncode == 0, proc.stderr

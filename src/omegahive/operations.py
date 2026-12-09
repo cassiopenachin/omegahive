@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import published
+from . import answer_block, published
 from .report.reader import PortFactory, read_view
 from .worker_seat import WorkerSeats
 
@@ -391,17 +391,31 @@ class Operations:
 
     def _prepare_answer(self, run: str, task: str, params: Mapping[str, Any], board: Board,
                   receipt: dict[str, Any]) -> list[list[str]]:
-        text = _text(params, "text")
-        if "\n" in text or text in ("--sha", "--resume-only"):
-            raise Refused("an answer from the page is one line; a long answer is committed "
-                          "under ## Answers and sent with hive-answer --sha")
+        raw = params.get("text")
+        multiline = isinstance(raw, str) and "\n" in raw.strip("\n")
+        text = raw.rstrip("\n") if isinstance(raw, str) and multiline \
+            else _text(params, "text")
+        if multiline:
+            if len(text) > answer_block.MAX_CHARS:
+                raise Refused(f"an answer is at most {answer_block.MAX_CHARS} characters, "
+                              f"got {len(text)}")
+        elif text in ("--sha", "--resume-only", "--text-file"):
+            raise Refused("an answer cannot be one of hive-answer's own options")
         _require_status(board, task, {"blocked"})
         latest = self.latest_question_seq(run, task)
         if latest is None or params.get("question_seq") != latest:
             raise Refused(f"this answer is for question {params.get('question_seq')}, but the "
                           f"task's latest question is {latest}; reload and answer that one")
         self._refuse_a_second_answer(run, task, latest, receipt["operation_id"])
-        return [[self._script("hive-answer"), task, text]]
+        if not multiline:
+            return [[self._script("hive-answer"), task, text]]
+        # A multi-line answer goes through a file, written once, exactly as approved: never
+        # a shell argument, never re-read from wherever it was displayed.
+        answers = self.receipts / "answers"
+        answers.mkdir(parents=True, exist_ok=True)
+        path = answers / f"{receipt['operation_id']}.txt"
+        path.write_text(text)
+        return [[self._script("hive-answer"), task, "--text-file", str(path)]]
 
     def _refuse_a_second_answer(self, run: str, task: str, question_seq: int,
                                 operation_id: str) -> None:
