@@ -10,6 +10,7 @@
   "env_file": "/home/operator/.config/omegahive/secrets/harness.env",
   "ops_socket": "/run/user/1000/omegahive/ops.sock",
   "receipts_dir": "/home/operator/.local/state/omegahive/receipts",
+  "notifier_state": "/home/operator/.local/share/containers/storage/volumes/omegahive_omegahive-notifier/_data/cursor.json",
   "operator_actor": "operator",
   "authority": {
     "web_login": "operator@example.com",

@@ -1051,6 +1051,24 @@ def executions_cmd(
 
 app.add_typer(ops_app, name="ops")
 
+executor_app = typer.Typer(help="The Slack approval executor (council answers).",
+                           no_args_is_help=True)
+
+
+@executor_app.command("serve")
+def executor_serve_cmd() -> None:
+    """Run the approval executor (omegahive-executor.service runs this)."""
+    from .executor.service import NotConfigured, serve
+
+    try:
+        serve()
+    except NotConfigured as exc:
+        typer.echo(f"hive executor: {exc}", err=True)
+        raise typer.Exit(1) from None
+
+
+app.add_typer(executor_app, name="executor")
+
 
 if __name__ == "__main__":
     app()

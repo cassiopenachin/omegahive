@@ -153,6 +153,7 @@ _SCHEMA: dict[str, Check] = {
     "env_file": _optional_path,
     "ops_socket": _path,
     "receipts_dir": _path,
+    "notifier_state": _path,
     "operator_actor": _actor,
     "authority.web_login": _optional_text,
     "authority.slack.team": _optional_text,
@@ -182,6 +183,10 @@ def _defaults(env: Mapping[str, str]) -> dict[str, object]:
         "env_file": None,
         "ops_socket": f"{runtime}/omegahive/ops.sock",
         "receipts_dir": f"{home}/.local/state/omegahive/receipts",
+        # The notifier's state file on the host (its compose volume, rootless podman): the
+        # approval executor reads the council thread map from it, read-only.
+        "notifier_state": (f"{home}/.local/share/containers/storage/volumes/"
+                           "omegahive_omegahive-notifier/_data/cursor.json"),
         "operator_actor": "operator",
         "authority.web_login": None,
         "authority.slack.team": None,

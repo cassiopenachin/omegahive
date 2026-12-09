@@ -275,3 +275,15 @@ def test_an_invalid_council_map_names_the_field(tmp_path, council):
     with pytest.raises(DeploymentError) as exc:
         resolve(ENV, _write(tmp_path, {"council": council}))
     assert exc.value.field.startswith("council")
+
+
+def test_the_notifier_state_defaults_to_the_notifier_volume_and_may_be_set(tmp_path):
+    from omegahive.deployment import resolve
+    home = str(tmp_path)
+    default = resolve({"HOME": home, "OMEGAHIVE_DEPLOYMENT": str(tmp_path / "none.json")})
+    assert default["notifier_state"] == (f"{home}/.local/share/containers/storage/volumes/"
+                                         "omegahive_omegahive-notifier/_data/cursor.json")
+    policy = tmp_path / "d.json"
+    policy.write_text(json.dumps({"notifier_state": "/srv/notifier/cursor.json"}))
+    assert resolve({"HOME": home, "OMEGAHIVE_DEPLOYMENT": str(policy)})["notifier_state"] \
+        == "/srv/notifier/cursor.json"
