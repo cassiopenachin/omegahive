@@ -170,7 +170,11 @@ class Operations:
     # --- the one entry point -----------------------------------------------------------
 
     def execute(self, operation: str, operation_id: str, surface: str,
-                params: Mapping[str, Any], login: str | None = None) -> dict[str, Any]:
+                params: Mapping[str, Any], login: str | None = None,
+                context: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Run one operation, or replay its receipt. `context` is evidence about the
+        request (the Slack interaction that approved it), kept in the receipt from the
+        first request and not part of the replay identity."""
         check = getattr(self, f"_prepare_{operation}", None)
         if check is None:
             raise Refused(f"unknown operation '{operation}'")
@@ -196,7 +200,7 @@ class Operations:
             receipt: dict[str, Any] = {
                 "operation_id": operation_id, "request": request, "run": run, "task": task,
                 "actor": self.d["operator_actor"], "started_at": _now(), "commands": [],
-                "notes": [], "login": login,
+                "notes": [], "login": login, "context": dict(context or {}),
             }
             path = self.receipts / f"{operation_id}.json"
             self.receipts.mkdir(parents=True, exist_ok=True)
@@ -367,6 +371,16 @@ class Operations:
         posted = [e for e in self._events(run, task) if e.event_type == "task.result_posted"]
         refs = posted[-1].payload.get("artifact_refs") if posted else None
         return refs[0].get("ref") if refs else None
+
+    def answer_context(self, run: str, task: str) -> dict[str, Any]:
+        """What the approval executor checks before showing or recording an answer."""
+        board = self._board(run).get(task, {})
+        latest = self.latest_question_seq(run, task)
+        answered = latest is not None and any(
+            e.event_type == "task.reported" and e.payload.get("kind") == "answer"
+            and e.payload.get("question_seq") == latest for e in self._events(run, task))
+        return {"status": board.get("status"), "owner": board.get("owner"),
+                "latest_question_seq": latest, "answered": answered}
 
     def latest_question_seq(self, run: str, task: str) -> int | None:
         asked = [e.seq for e in self._events(run, task) if e.event_type == "question.asked"]

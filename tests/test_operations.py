@@ -942,3 +942,30 @@ def test_an_absent_service_is_named(tmp_path):
 
     with pytest.raises(OpsUnavailable, match="not answering"):
         OpsClient(str(tmp_path / "absent.sock")).tail("t1")
+
+
+# --- what the approval executor needs from the service --------------------------------------
+
+def test_a_request_context_is_kept_but_is_not_part_of_the_replay_identity(rig, tmp_path):
+    """Two clicks on one proposal are one operation; each click's interaction reference is
+    evidence, not identity. The first is kept."""
+    first = rig.ops.execute("answer", "op-ctx", "cli", ANSWER, context={"action_ts": "1.1"})
+    again = rig.ops.execute("answer", "op-ctx", "cli", ANSWER, context={"action_ts": "2.2"})
+    assert again["replayed"] is True and first["status"] == "done"
+    receipt = json.loads((tmp_path / "receipts" / "op-ctx.json").read_text())
+    assert receipt["context"] == {"action_ts": "1.1"}
+    assert len(hive_answers(rig)) == 1
+
+
+def test_the_answer_context_reads_status_owner_and_the_open_question(rig):
+    assert rig.ops.answer_context(RUN, "t1") == {
+        "status": "blocked", "owner": "w-t1", "latest_question_seq": 11, "answered": False}
+    rig.events.append(ev(13, "task.reported", {"kind": "answer", "ref": "o@x",
+                                               "question_seq": 11}, actor=HUMAN))
+    assert rig.ops.answer_context(RUN, "t1")["answered"] is True
+
+
+def test_the_answer_context_and_context_travel_over_the_socket(served):
+    assert served.answer_context(RUN, "t1")["latest_question_seq"] == 11
+    receipt = served.operate("answer", "op-sx", ANSWER, context={"action_ts": "3.3"})
+    assert receipt["context"] == {"action_ts": "3.3"}
