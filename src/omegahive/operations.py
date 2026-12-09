@@ -94,7 +94,7 @@ def _may_have_answered(receipt: Mapping[str, Any]) -> bool:
 
 
 # What the Slack approval executor may request. Nothing else, whatever its parameters.
-SLACK_OPERATIONS = frozenset({"answer"})
+SLACK_OPERATIONS = frozenset({"answer", "answer_nudge"})
 
 
 class Forbidden(Refused):
@@ -212,6 +212,7 @@ class Operations:
                     return self._replay(operation_id, request) or {}
             board = self._board(run)
             receipt["status_before"] = board.get(task, {}).get("status")
+            receipt["owner_before"] = board.get(task, {}).get("owner")
             try:
                 commands = check(run, task, params, board, receipt)
                 env = self._env(operation_id)
@@ -219,6 +220,7 @@ class Operations:
                     # hive-answer re-checks it before writing, so a question that arrives
                     # between this check and the emit is never credited with this answer.
                     env["HIVE_QUESTION_SEQ"] = str(params["question_seq"])
+                env.update(receipt.pop("_env", {}))
                 for argv in commands:
                     result = self.runner(argv, env, self.timeout)
                     receipt["commands"].append(result)
@@ -233,16 +235,20 @@ class Operations:
                     except (json.JSONDecodeError, AttributeError):
                         state = None
                     receipt["merged"] = state == "MERGED"
-                nudges = operation in ("answer", "resume")
+                if operation == "answer":
+                    landed = re.search(r"and pushed \(([0-9a-f]{40})\)", " ".join(
+                        c["stdout"] for c in receipt["commands"]))
+                    receipt["answer_sha"] = landed.group(1) if landed else None
+                nudges = operation in ("answer", "resume", "answer_nudge")
                 ok = {0, NUDGE_UNCONFIRMED} if nudges else {0}
                 failed = [c for c in receipt["commands"] if c["exit_status"] not in ok]
                 if not failed and receipt["commands"] \
                         and receipt["commands"][-1]["exit_status"] == NUDGE_UNCONFIRMED:
-                    receipt["notes"].append(NUDGE_NOTE if operation == "answer"
+                    receipt["notes"].append(NUDGE_NOTE if operation in ("answer", "answer_nudge")
                                             else UNCONFIRMED_NOTE)
                 receipt["status"] = "failed" if failed else "done"
                 receipt["message"] = (failed[0]["stderr"] or failed[0]["stdout"]).strip() \
-                    if failed else "done"
+                    if failed else receipt.pop("_message", "done")
                 if not failed and receipt.get("merged") is False:
                     receipt["status"] = "failed"
                     receipt["message"] = (f"gh pr merge exited 0, but GitHub now calls the PR "
@@ -262,7 +268,7 @@ class Operations:
         if surface == "slack":
             # The approval executor, a local process, verified the Slack interaction and
             # names the Slack user who approved. Only the policy's user may approve, and
-            # only an answer: the executor's one recovery is added when it is defined.
+            # only an answer and its one recovery nudge.
             expected = (self.d["authority"].get("slack") or {}).get("user")
             if not expected or login != expected:
                 raise Forbidden("this Slack user may not operate the hive "
@@ -477,6 +483,53 @@ class Operations:
                           "takes one answer. Check the order's '## Answers' before "
                           "doing anything by hand")
 
+    def _prepare_answer_nudge(self, run: str, task: str, params: Mapping[str, Any],
+                              board: Board, receipt: dict[str, Any]) -> list[list[str]]:
+        """The one recovery after an answer whose nudge was unconfirmed (exit 3): the answer
+        nudge again, for the commit that already holds the answer. Nothing is appended or
+        reported. One per answer, under the ID `<answer operation>.recovery`, so a retry or
+        restart replays it. Sent only while the task is still blocked on the same question
+        and owned by the same worker, to a live window; skipped if the worker already
+        unblocked. Never the general resume, whose text tells the worker no answer landed."""
+        answer_op = _text(params, "answer_operation")
+        expected_id = f"{answer_op}.recovery"
+        if receipt["operation_id"] != expected_id:
+            raise Refused(f"the recovery for {answer_op} has one operation id, {expected_id}")
+        path = self.receipts / f"{answer_op}.json"
+        try:
+            answer = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            raise Refused(f"no readable receipt for answer operation {answer_op}") from None
+        request = answer.get("request") or {}
+        asked = request.get("params") or {}
+        if request.get("operation") != "answer" or (asked.get("run"), asked.get("task")) \
+                != (run, task):
+            raise Refused(f"{answer_op} is not an answer to {run}/{task}")
+        if answer.get("status") != "done" or NUDGE_NOTE not in (answer.get("notes") or []):
+            raise Refused(f"{answer_op} did not end with an unconfirmed nudge; the recovery "
+                          "is only for that case")
+        sha, owner, seq = answer.get("answer_sha"), answer.get("owner_before"), \
+            asked.get("question_seq")
+        if not sha or not owner:
+            raise Refused(f"{answer_op}'s receipt does not name its commit and worker")
+        # A changed worker is refused before anything else: a reassignment also moves the
+        # task out of blocked, and must not read as "already unblocked".
+        if board.get(task, {}).get("owner") != owner:
+            raise Refused(f"'{task}' is now owned by '{board.get(task, {}).get('owner')}', not "
+                          f"'{owner}', the worker the answer was for")
+        if board.get(task, {}).get("status") != "blocked":
+            receipt["_message"] = (f"'{task}' is already unblocked "
+                                   f"({board.get(task, {}).get('status')}); nothing sent")
+            return []
+        if self.latest_question_seq(run, task) != seq:
+            raise Refused(f"a newer question than {seq} has been asked; the recovery is for "
+                          "the question that was answered")
+        if self.seats.live_workers([task]) != [task]:
+            raise Refused(f"'{task}' has no live worker window; a worker whose session "
+                          "exited is a seat to recover, not a process to wake")
+        receipt["_env"] = {"HIVE_QUESTION_SEQ": str(seq), "HIVE_EXPECTED_OWNER": owner}
+        return [[self._script("hive-answer"), task, "--renudge", sha]]
+
     def _answer_trace(self, run: str, task: str, operation_id: str,
                       receipt: Mapping[str, Any]) -> tuple[str, str]:
         """Whether an answer operation's answer landed, from the evidence, in order:
@@ -520,7 +573,7 @@ class Operations:
         settled = dict(previous)
         settled["notes"] = list(previous.get("notes") or [])
         if kind == "recorded":
-            settled.update(status="done", reconciled="recorded",
+            settled.update(status="done", reconciled="recorded", answer_sha=detail,
                            message=f"answer recorded in commit {detail}")
             seq = (previous.get("request") or {}).get("params", {}).get("question_seq")
             if not any(e.event_type == "task.reported" and e.payload.get("kind") == "answer"

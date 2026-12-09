@@ -1432,7 +1432,7 @@ check "sha-answer: wakes the recorded native session" \
 check "sha-answer: turn 002 is a resume, not a fresh launch" \
   "jq -e '.turn_kind == \"resume\"' '$WORK/$SHAWORKER/run/turns/002/turn.json' >/dev/null"
 check "sha-answer: the resume prompt carries the conditional-unblock rule" \
-  "jq -r '.argv[-1]' '$WORK/$SHAWORKER/run/turns/002/turn.json' | grep -qF 'task.unblocked ONLY if'"
+  "jq -r '.argv[-1]' '$WORK/$SHAWORKER/run/turns/002/turn.json' | grep -qF 'ONLY if that answer resolves what you asked'"
 check "sha-answer: reused the existing window rather than opening a second" \
   "[ \"\$(tmux list-windows -t '=$TMUX_SESSION' -F '#{window_name}' | grep -cxF '$SHATASK')\" = 1 ]"
 # A prepared turn is not a run turn. Wait for turn 002 to actually finish in that pane and

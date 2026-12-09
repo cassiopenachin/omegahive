@@ -774,13 +774,110 @@ def test_no_slack_user_in_the_policy_means_no_slack_surface(rig):
 
 @pytest.mark.parametrize("operation", ["launch", "close", "merge", "abandon", "resume"])
 def test_the_slack_surface_may_only_answer(rig, operation):
-    """The executor's authority is the answer and the one recovery the council settles.
-    Until that recovery is defined, nothing else passes, whatever the parameters."""
+    """The executor's authority is the answer and its one recovery nudge. Nothing else
+    passes, whatever the parameters; the general resume in particular is not its to ask."""
     _slack(rig)
     with pytest.raises(Refused, match="slack surface"):
         rig.ops.execute(operation, "op-sl4", "slack",
                         {"run": RUN, "task": "t1", "reason": "x"}, login=APPROVER)
     assert rig.calls == []
+
+
+# --- the one recovery nudge after an unconfirmed answer nudge (disposition C4) ------------
+
+SHA = "d" * 40
+LANDED = f"hive-answer: appended to projects/p/orders/2026-10-01-t1.md and pushed ({SHA})\n"
+
+
+def _answered_unconfirmed(rig, op_id="op-ans"):
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": 3, "stdout": LANDED,
+                                                 "stderr": "could not confirm\n"}
+    receipt = rig.ops.execute("answer", op_id, "cli", ANSWER)
+    rig.ops.runner = runner
+    rig.calls.clear()
+    return receipt
+
+
+def _renudge(rig, op_id="op-ans.recovery", answer="op-ans", surface="cli", login=None):
+    return rig.ops.execute("answer_nudge", op_id, surface,
+                           {"run": RUN, "task": "t1", "answer_operation": answer},
+                           login=login)
+
+
+def test_the_answer_receipt_keeps_its_commit_and_its_worker(rig):
+    receipt = _answered_unconfirmed(rig)
+    assert receipt["answer_sha"] == SHA
+    assert receipt["owner_before"] == "w-t1"
+
+
+def test_after_an_unconfirmed_nudge_one_recovery_resends_the_answer_nudge(rig):
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    receipt = _renudge(rig)
+    assert receipt["status"] == "done", receipt
+    ((argv, env),) = rig.calls
+    assert argv == ["/opt/hive/scripts/hive-answer", "t1", "--renudge", SHA]
+    assert env["HIVE_QUESTION_SEQ"] == "11" and env["HIVE_EXPECTED_OWNER"] == "w-t1"
+
+
+def test_the_recovery_replays_rather_than_nudging_twice(rig):
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    _renudge(rig)
+    again = _renudge(rig)
+    assert again["replayed"] is True and len(rig.calls) == 1
+
+
+def test_the_recovery_has_one_id_derived_from_the_answer(rig):
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    receipt = _renudge(rig, op_id="op-another")
+    assert receipt["status"] == "refused" and "op-ans.recovery" in receipt["message"]
+    assert rig.calls == []
+
+
+def test_no_recovery_after_a_confirmed_nudge(rig):
+    rig.ops.execute("answer", "op-ans", "cli", ANSWER)
+    rig.seats.live.add("t1")
+    rig.calls.clear()
+    receipt = _renudge(rig)
+    assert receipt["status"] == "refused" and "unconfirmed" in receipt["message"]
+    assert rig.calls == []
+
+
+def test_a_worker_that_already_unblocked_is_not_nudged(rig):
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    rig.events.append(ev(13, "task.unblocked", {"question_seq": 11}))
+    receipt = _renudge(rig)
+    assert receipt["status"] == "done" and "already unblocked" in receipt["message"]
+    assert rig.calls == []
+
+
+@pytest.mark.parametrize("change", ["newer question", "replaced worker", "dead window"])
+def test_the_recovery_refuses_a_changed_target(rig, change):
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    if change == "newer question":
+        rig.events.append(ev(13, "question.asked", {"text": "and now?"}))
+    elif change == "replaced worker":
+        rig.events.extend([ev(13, "worker.registered", {"worker_id": "w-new"}, None, HUMAN),  # type: ignore[arg-type]
+                           ev(14, "task.reassigned", {"from": "w-t1", "to": "w-new"}, "t1",
+                              Actor(role="coordinator", id="operator"))])
+    else:
+        rig.seats.live.clear()
+    receipt = _renudge(rig)
+    assert receipt["status"] == "refused", receipt
+    assert rig.calls == []
+
+
+def test_the_executor_may_request_the_recovery(rig):
+    _slack(rig)
+    _answered_unconfirmed(rig)
+    rig.seats.live.add("t1")
+    assert _renudge(rig, surface="slack", login=APPROVER)["status"] == "done"
 
 
 def test_the_policys_login_may_operate_from_the_web(rig):
