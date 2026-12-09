@@ -31,7 +31,7 @@
 # authors the long-form answer below the order's `## Answers` heading in its own
 # commit and pushes it by ordinary git means (this tool never does that part).
 # `--sha` then verifies the ALREADY-PUSHED commit — full sha, reachable from the
-# hub's main, touches only the target order, and its diff is a pure addition
+# hub's main, changes the target order (other files may land with it), and the order's diff is a pure addition
 # entirely below the `## Answers` heading — and, only once every check passes,
 # performs the same safe tmux nudge as the text form. It never stages, commits,
 # rebases, or pushes anything itself; the durable operator gate (a human commit
@@ -125,10 +125,14 @@ elif [ -n "$SHA" ]; then
   [ "$#" -eq 1 ] || die "commit $SHA has no parent (it is a repo root); --sha needs a commit that only appends to an existing order"
   PARENT="$1"
 
+  # The commit must change the order; other files may ride along. A council check-in lands
+  # its answer together with the seats' answer and review files, and the worker reads only
+  # the order. Everything that protects the worker is checked on the order's own diff below.
+  # Requiring the order to change is what keeps a commit that answers nothing from passing
+  # those diff checks vacuously.
   CHANGED=$(git -C "$OPS_WS" show --name-only --format= "$SHA" | grep -v '^$' || true)
-  CHANGED_N=$(printf '%s\n' "$CHANGED" | grep -c .)
-  [ "$CHANGED_N" -eq 1 ] && [ "$CHANGED" = "$REL" ] \
-    || die "commit $SHA changes more than the target order ($REL); --sha refuses a mixed commit. Changed: $(printf '%s' "$CHANGED" | tr '\n' ' ')"
+  grep -qxF -- "$REL" <<<"$CHANGED" \
+    || die "commit $SHA does not change the target order ($REL); the answer belongs below its '## Answers' heading. Changed: $(tr '\n' ' ' <<<"$CHANGED")"
 
   DELETIONS=$(git -C "$OPS_WS" diff --numstat "$PARENT" "$SHA" -- "$REL" | awk '{print $2}')
   # --numstat prints a literal "-" (not a count) for a diff git flags as binary —
