@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import signal
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -81,7 +80,9 @@ def serve() -> None:
     mode = SocketMode(WebApi(env[APP_TOKEN], secrets=(env[BOT_TOKEN],)),
                       lambda envelope: dispatch(envelope, channels, executor.on_message,
                                                 executor.on_block_action))
+    # SIGTERM keeps its default (terminate): the read loop cannot be interrupted, and an
+    # approved operation is held on disk until its outcome is reported, so a stop at any
+    # point loses no approval.
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
     log.info("executor: watching %d council channel(s)", len(channels))
     mode.run_forever(stop)

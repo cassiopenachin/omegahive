@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..answer_block import MAX_CHARS
+from ..answer_block import MAX_CHARS, _fence, normalize
 
 TITLE = "Publication request (not an approval)"
 _NAME = re.compile(r"[A-Za-z0-9._-]+")
@@ -55,8 +55,7 @@ def unescape(text: str) -> str:
 
 def render_request(run: str, task: str, question_seq: int, answer: str) -> str:
     """The form a seat posts (also used by the seat guidance and the tests)."""
-    longest = max((len(r) for r in re.findall(r"`+", answer)), default=0)
-    fence = "`" * max(3, longest + 1)
+    fence = _fence(answer)
     return "\n".join([TITLE, f"Run: {run}", f"Task: {task}", f"Question: {question_seq}",
                       fence, answer, fence])
 
@@ -96,7 +95,9 @@ def parse_request(text: str) -> Request:
     body = lines[i + 1:end]
     if fence in body:
         raise RequestError("text after the closing fence")
-    answer = unescape("\n".join(body))
+    # Normalized as the operation service records it, so the text shown for approval is
+    # the text that lands.
+    answer = normalize(unescape("\n".join(body)))
     if not answer.strip():
         raise RequestError("the answer block is empty")
     if len(answer) > MAX_CHARS:

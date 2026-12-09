@@ -37,6 +37,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..notifier.format import _mrkdwn_escape as _esc
 from ..operations import NUDGE_NOTE
 from .proposals import ProposalStore
 from .request import TITLE, Request, RequestError, parse_request
@@ -45,7 +46,6 @@ log = logging.getLogger("omegahive.executor")
 
 ACTION_ID = "approve_answer"
 _CHUNK = 2900          # under Block Kit's 3000-character text limit
-_LANDED = ("hive-answer: appended to ", "answer committed locally")
 
 
 class Slack(Protocol):
@@ -76,10 +76,6 @@ def _chunks(text: str) -> list[str]:
         rest = rest[cut:]
     out.append(rest)
     return out
-
-
-def _esc(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def operation_id(channel: str, reply_ts: str, approver: str) -> str:
@@ -114,7 +110,10 @@ class Executor:
     def on_message(self, event: Mapping[str, Any]) -> None:
         """A message event from a council channel. Only a new, unedited post that is a
         publication request is considered; everything else is ignored."""
-        if event.get("type") != "message" or event.get("subtype") or event.get("edited"):
+        # A seat's post may arrive as a bot_message (a gateway that sets a per-seat name or
+        # icon); any other subtype is an edit, a deletion or a system message.
+        if event.get("type") != "message" or event.get("edited") \
+                or event.get("subtype") not in (None, "bot_message"):
             return
         text = str(event.get("text") or "")
         if not text.startswith(TITLE):
@@ -124,15 +123,22 @@ class Executor:
         try:
             request = parse_request(text)
             entry = self._entry(request.run, channel)
+            if not event.get("user"):
+                raise Refusal("cannot tell which Slack user posted this (a bot message with "
+                              "no user); only the project's author seat may request "
+                              "publication")
             if event.get("user") != entry["author"]:
                 raise Refusal("only the project's author seat may request publication")
             self._check_thread(request, channel, thread_ts)
-            context = self._ops.answer_context(request.run, request.task)
+            try:
+                context = self._ops.answer_context(request.run, request.task)
+            except Exception as exc:  # noqa: BLE001 — unavailable, said, never silent
+                raise Refusal(f"the operation service did not answer ({exc}); post the "
+                              "request again") from None
             self._check_open(request, context)
         except (RequestError, Refusal) as exc:
             if thread_ts:
-                self._slack.post(channel, f"Publication request refused: {exc}",
-                                 thread_ts=str(thread_ts))
+                self._say(channel, str(thread_ts), f"Publication request refused: {exc}")
             log.info("publication request %s/%s refused: %s", channel, ts, exc)
             return
         key = self._store.save(channel, ts, {
@@ -220,7 +226,11 @@ class Executor:
                                       proposal["question_seq"]) != proposal["key"]:
                 self._close(proposal, "superseded by a newer proposal; nothing recorded")
                 raise Refusal("a newer proposal for this question supersedes this one")
-            context = self._ops.answer_context(proposal["run"], proposal["task"])
+            try:
+                context = self._ops.answer_context(proposal["run"], proposal["task"])
+            except Exception as exc:  # noqa: BLE001 — unavailable, said, never silent
+                raise Refusal(f"the operation service did not answer ({exc}); click "
+                              "Approve again") from None
             if context.get("owner") != proposal["owner"]:
                 raise Refusal(f"the task's worker changed ({proposal['owner']} → "
                               f"{context.get('owner')}); request publication again")
@@ -230,7 +240,7 @@ class Executor:
         except Refusal as exc:
             where = proposal.get("thread_ts") if proposal else None
             if where:
-                self._slack.post(channel, f"Approval refused: {exc}", thread_ts=str(where))
+                self._say(channel, str(where), f"Approval refused: {exc}")
             log.info("approval on %s/%s by %s refused: %s", channel, reply_ts, user, exc)
             return
         op = operation_id(channel, reply_ts, user)
@@ -264,45 +274,79 @@ class Executor:
 
     def _run(self, job: Mapping[str, Any]) -> None:
         proposal, op, user = job["proposal"], job["operation_id"], job["approver"]
+        held = self._pending / f"{op}.json"
         params = {"run": proposal["run"], "task": proposal["task"],
-                  "question_seq": proposal["question_seq"], "text": proposal["answer"]}
-        receipt = self._ops.operate("answer", op, params, surface="slack", login=user,
-                                    context=job["context"])
+                  "question_seq": proposal["question_seq"], "text": proposal["answer"],
+                  "expected_owner": proposal["owner"]}
+        try:
+            receipt = self._ops.operate("answer", op, params, surface="slack", login=user,
+                                        context=job["context"])
+        except Exception as exc:  # noqa: BLE001 — said in the thread, never silent
+            # Whether the service received it is unknown; a second click is the same
+            # operation id, so the service replays or reconciles it. Nothing stays held.
+            held.unlink(missing_ok=True)
+            self._say(proposal["channel"], str(proposal["thread_ts"]),
+                      f"The operation service did not answer ({exc}). Nothing is known to be "
+                      "recorded; click Approve again, which repeats the same operation.")
+            return
         outcome, recorded = self._outcome(receipt)
         if recorded and NUDGE_NOTE in (receipt.get("notes") or []):
+            outcome += " " + self._recover_nudge(op, proposal, user, job["context"])
+        if recorded:
+            outcome += " Continuation not yet observed."
+        held.unlink(missing_ok=True)      # the receipt holds the truth from here on
+        self._close(proposal, f"Approved by <@{user}>. {outcome}")
+        self._say(proposal["channel"], str(proposal["thread_ts"]), outcome)
+
+    def _recover_nudge(self, op: str, proposal: Mapping[str, Any], user: str,
+                       context: Mapping[str, Any]) -> str:
+        try:
             again = self._ops.operate("answer_nudge", f"{op}.recovery",
                                       {"run": proposal["run"], "task": proposal["task"],
                                        "answer_operation": op},
-                                      surface="slack", login=user, context=job["context"])
-            confirmed = again.get("status") == "done" \
-                and NUDGE_NOTE not in (again.get("notes") or [])
-            outcome += (" The one recovery nudge was sent and confirmed." if confirmed else
-                        f" The one recovery nudge: {again.get('status')}"
-                        f" — {again.get('message', '')}".rstrip(" —"))
-        if recorded:
-            outcome += " Continuation not yet observed."
-        self._close(proposal, f"Approved by <@{user}>. {outcome}")
-        self._slack.post(proposal["channel"], outcome, thread_ts=str(proposal["thread_ts"]))
-        (self._pending / f"{op}.json").unlink(missing_ok=True)
+                                      surface="slack", login=user, context=context)
+        except Exception as exc:  # noqa: BLE001
+            return f"The recovery nudge could not be requested: {exc}."
+        sent = bool(again.get("commands"))
+        if again.get("status") == "done" and sent \
+                and NUDGE_NOTE not in (again.get("notes") or []):
+            return "The one recovery nudge was sent and confirmed."
+        if again.get("status") == "done" and not sent:
+            return f"No recovery nudge was needed: {again.get('message', '')}."
+        return (f"The one recovery nudge: {again.get('status')} — "
+                f"{again.get('message', '')}.")
 
     @staticmethod
     def _outcome(receipt: Mapping[str, Any]) -> tuple[str, bool]:
+        """What the receipt shows, from the service's own fields (status, answer_landed,
+        reconciled), never from a command's printed words."""
         status, message = receipt.get("status"), str(receipt.get("message") or "")
-        sha = receipt.get("answer_sha")
+        landed, sha = receipt.get("answer_landed"), receipt.get("answer_sha")
         commit = f" in commit {str(sha)[:12]}" if sha else ""
         if status == "done":
+            if receipt.get("reconciled") == "recorded":
+                return (f"Answer recorded{commit}; whether the worker was nudged is not "
+                        "known.", True)
             if NUDGE_NOTE in (receipt.get("notes") or []):
                 return f"Answer recorded{commit}, nudge unconfirmed.", True
             return f"Answer recorded{commit}, nudge confirmed.", True
-        if status == "failed":
-            said = " ".join(f"{c.get('stdout', '')} {c.get('stderr', '')}"
-                            for c in receipt.get("commands") or [])
-            if sha or any(marker in said for marker in _LANDED):
-                return f"Answer recorded{commit}, nudge impossible: {message}", True
+        if status == "failed" and landed == "hub":
+            return f"Answer recorded{commit}, nudge impossible: {message}", True
+        if status == "failed" and landed == "local":
+            return (f"The answer is in the operator workspace but not on the hub; settle it "
+                    f"there before anything else: {message}", False)
+        if status == "failed" and landed == "no":
             return f"Failed before recording; nothing recorded: {message}", False
-        if status == "unknown":
+        if status in ("failed", "unknown"):
             return f"Outcome unknown: {message}", False
         return f"Refused: {message}", False
+
+    def _say(self, channel: str, thread_ts: str, text: str) -> None:
+        """A thread post that cannot take the executor down; the receipt is the record."""
+        try:
+            self._slack.post(channel, text, thread_ts=thread_ts)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not post to %s/%s: %s", channel, thread_ts, exc)
 
     def _close(self, proposal: Mapping[str, Any], status: str) -> None:
         """Replace the reply's button with its outcome; the answer text stays as shown."""

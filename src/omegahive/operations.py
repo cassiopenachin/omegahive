@@ -79,18 +79,16 @@ def _says_landed(receipt: Mapping[str, Any]) -> bool:
 
 
 def _may_have_answered(receipt: Mapping[str, Any]) -> bool:
-    """Whether an earlier answer operation may have recorded its answer. Done: yes. Still
-    running, left running by a crash, or settled as unknown: yes. Failed: only if hive-answer said
-    the answer reached a commit, or if it timed out; a failure before that (a refusal, a git
-    error, a newer question) wrote nothing and leaves the question open. Refused: no."""
-    status = receipt.get("status")
-    if status in ("done", "running", "unknown"):
-        return True
-    if status != "failed":
-        return False
-    if any(c.get("timed_out") for c in receipt.get("commands") or []):
-        return True          # killed mid-run: the answer may have landed before the kill
-    return _says_landed(receipt)
+    """Whether an earlier answer operation may have recorded its answer, before the
+    evidence is consulted. Every status but refused may have: a failure can follow a local
+    commit or a half-written order whatever hive-answer printed (a failed rebase, a commit
+    hook), so a failed operation is decided by its trace (_answer_trace), never its words.
+    Only a trace of "absent" leaves the question open."""
+    return receipt.get("status") != "refused"
+
+
+_LANDED_FROM_TRACE = {"recorded": "hub", "local": "local", "dirty": "local",
+                      "absent": "no", "unreadable": "unknown", "conflict": "unknown"}
 
 
 # What the Slack approval executor may request. Nothing else, whatever its parameters.
@@ -188,7 +186,8 @@ class Operations:
             replay = self._replay(operation_id, request)
             rerun = False
             if replay is not None:
-                if operation != "answer" or replay.get("status") not in ("running", "failed"):
+                if operation != "answer" \
+                        or replay.get("status") not in ("running", "failed", "unknown"):
                     return replay
                 # Holding the task lock, a "running" receipt is a dead process's. Decide
                 # from the evidence whether its answer landed; only proof that nothing was
@@ -243,6 +242,7 @@ class Operations:
                     landed = re.search(r"and pushed \(([0-9a-f]{40})\)", " ".join(
                         c["stdout"] for c in receipt["commands"]))
                     receipt["answer_sha"] = landed.group(1) if landed else None
+                    receipt["answer_landed"] = "hub" if landed else None
                 nudges = operation in ("answer", "resume", "answer_nudge")
                 ok = {0, NUDGE_UNCONFIRMED} if nudges else {0}
                 failed = [c for c in receipt["commands"] if c["exit_status"] not in ok]
@@ -253,6 +253,16 @@ class Operations:
                 receipt["status"] = "failed" if failed else "done"
                 receipt["message"] = (failed[0]["stderr"] or failed[0]["stdout"]).strip() \
                     if failed else receipt.pop("_message", "done")
+                if operation == "answer" and receipt["answer_landed"] is None \
+                        and not failed:
+                    receipt["answer_landed"] = "hub"   # exit 0 or 3 comes only after the push
+                elif operation == "answer" and receipt["answer_landed"] is None:
+                    # Where the answer is, for whoever reports the outcome: from the
+                    # evidence (still under the task lock), never from hive-answer's words.
+                    kind, detail = self._answer_trace(run, task, operation_id, receipt)
+                    receipt["answer_landed"] = _LANDED_FROM_TRACE[kind]
+                    if kind == "recorded":
+                        receipt["answer_sha"] = detail
                 if not failed and receipt.get("merged") is False:
                     receipt["status"] = "failed"
                     receipt["message"] = (f"gh pr merge exited 0, but GitHub now calls the PR "
@@ -374,12 +384,15 @@ class Operations:
 
     def answer_context(self, run: str, task: str) -> dict[str, Any]:
         """What the approval executor checks before showing or recording an answer."""
-        board = self._board(run).get(task, {})
-        latest = self.latest_question_seq(run, task)
+        view = self._view(run)                 # one read for the board and the events
+        here = view.board.tasks.get(task) if view.board is not None else None
+        events = [e for e in view.events if e.task_id == task]
+        asked = [e.seq for e in events if e.event_type == "question.asked"]
+        latest = max(asked) if asked else None
         answered = latest is not None and any(
             e.event_type == "task.reported" and e.payload.get("kind") == "answer"
-            and e.payload.get("question_seq") == latest for e in self._events(run, task))
-        return {"status": board.get("status"), "owner": board.get("owner"),
+            and e.payload.get("question_seq") == latest for e in events)
+        return {"status": here.status if here else None, "owner": here.owner if here else None,
                 "latest_question_seq": latest, "answered": answered}
 
     def latest_question_seq(self, run: str, task: str) -> int | None:
@@ -431,7 +444,7 @@ class Operations:
                   receipt: dict[str, Any]) -> list[list[str]]:
         raw = params.get("text")
         multiline = isinstance(raw, str) and "\n" in raw.strip("\n")
-        text = raw.rstrip("\n") if isinstance(raw, str) and multiline \
+        text = answer_block.normalize(raw) if isinstance(raw, str) and multiline \
             else _text(params, "text")
         if multiline:
             if len(text) > answer_block.MAX_CHARS:
@@ -440,6 +453,12 @@ class Operations:
         elif text in ("--sha", "--resume-only", "--text-file"):
             raise Refused("an answer cannot be one of hive-answer's own options")
         _require_status(board, task, {"blocked"})
+        expected = params.get("expected_owner")
+        if expected is not None and board.get(task, {}).get("owner") != expected:
+            # An approval names the worker it was made for; a held approval replayed after
+            # a reassignment must not answer the replacement.
+            raise Refused(f"this answer was approved for worker '{expected}', but '{task}' is "
+                          f"now owned by '{board.get(task, {}).get('owner')}'")
         latest = self.latest_question_seq(run, task)
         if latest is None or params.get("question_seq") != latest:
             raise Refused(f"this answer is for question {params.get('question_seq')}, but the "
@@ -588,7 +607,13 @@ class Operations:
         settled["notes"] = list(previous.get("notes") or [])
         if kind == "recorded":
             settled.update(status="done", reconciled="recorded", answer_sha=detail,
-                           message=f"answer recorded in commit {detail}")
+                           answer_landed="hub",
+                           message=f"answer recorded in commit {detail}; whether the worker "
+                                   "was nudged is not known")
+            # The commit proves the answer, not the nudge: the earlier run may have died, or
+            # failed, before or at the nudge. The one recovery nudge may follow.
+            if NUDGE_NOTE not in settled["notes"]:
+                settled["notes"].append(NUDGE_NOTE)
             seq = (previous.get("request") or {}).get("params", {}).get("question_seq")
             if not any(e.event_type == "task.reported" and e.payload.get("kind") == "answer"
                        and e.payload.get("question_seq") == seq
@@ -597,6 +622,7 @@ class Operations:
                                         "missing from the spine; nothing was answered again")
         else:
             settled.update(status="unknown", reconciled=kind,
+                           answer_landed=_LANDED_FROM_TRACE[kind],
                            message=f"whether the answer landed is unknown: {detail}. Nothing "
                                    "is answered again until that is settled; asking again "
                                    "repeats this check")

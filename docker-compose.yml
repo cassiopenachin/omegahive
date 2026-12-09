@@ -293,9 +293,6 @@ services:
       # notifier.env) or telegram (reads TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID). Rollback to
       # Telegram is OMEGAHIVE_NOTIFIER_TRANSPORT=telegram in .env and a notifier restart.
       OMEGAHIVE_NOTIFIER_TRANSPORT: ${OMEGAHIVE_NOTIFIER_TRANSPORT:-slack}
-      # The deployment policy, read for its `council` map (run -> council channel and author
-      # seat). Mounted read-only below; with no map in it, nothing is routed to councils.
-      OMEGAHIVE_DEPLOYMENT: /etc/omegahive/deployment.json
     env_file:
       # OMEGAHIVE_DATABASE_URL (the read path) plus the shared portfolio run cut
       # (OMEGAHIVE_PORTFOLIO_EXCLUDE / OMEGAHIVE_ACTIVE_WINDOW_DAYS).
@@ -322,17 +319,8 @@ services:
       # rootless Podman gives each container a unique MCS category and a *new* notifier
       # instance is denied read/write to the previous one's state file (restart breaks).
       - omegahive-notifier:/var/lib/omegahive/notifier:z   # persisted per-run read cursors
-      # The host's deployment policy, read-only (the council map). The file must exist on
-      # the host; an empty object `{}` is a valid policy with no council routing. Long
-      # form so a missing file fails `up` loudly instead of Docker creating a DIRECTORY at
-      # that path, which would break every host tool that reads the policy.
-      - type: bind
-        source: ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}
-        target: /etc/omegahive/deployment.json
-        read_only: true
-        bind:
-          create_host_path: false
-          selinux: z
+      # Council routing is opt-in: docker-compose.council.yml mounts the host's deployment
+      # policy here. Without it the notifier reads no policy and routes nothing to councils.
 
   # Containerized backup: pg_dump of the log store from the pinned postgres image
   # (deployment spec §4/§5). `profiles: [ops]` keeps it out of a plain `up`; the

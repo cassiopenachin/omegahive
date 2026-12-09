@@ -42,8 +42,10 @@ class FakeOps:
         self.calls: list[dict[str, Any]] = []
         self.receipts: dict[str, dict[str, Any]] = {}
         self.answer_receipt: dict[str, Any] = {"status": "done", "notes": [],
-                                               "answer_sha": "a" * 40, "message": "done"}
-        self.nudge_receipt: dict[str, Any] = {"status": "done", "notes": [], "message": "done"}
+                                               "answer_sha": "a" * 40, "answer_landed": "hub",
+                                               "message": "done"}
+        self.nudge_receipt: dict[str, Any] = {"status": "done", "notes": [], "message": "done",
+                                              "commands": [{"exit_status": 0}]}
 
     def answer_context(self, run, task):
         return dict(self.context)
@@ -164,7 +166,7 @@ def test_approval_records_the_proposal_text_through_the_slack_surface(rig):
     assert call["operation"] == "answer" and call["surface"] == "slack"
     assert call["login"] == APPROVER
     assert call["params"] == {"run": "agimaze", "task": "t1", "question_seq": 7,
-                              "text": answer}
+                              "text": answer, "expected_owner": "w-t1"}
     assert call["operation_id"] == operation_id(CHANNEL, reply["ts"], APPROVER)
     assert call["context"]["reply_ts"] == reply["ts"]
     outcome = rig.slack.posts[-1]["text"]
@@ -224,7 +226,7 @@ def test_a_changed_target_between_proposal_and_click_is_refused(rig, context, wh
 # --- outcomes --------------------------------------------------------------------------------
 
 def test_an_unconfirmed_nudge_gets_the_one_recovery(rig):
-    rig.ops.answer_receipt = {"status": "done", "notes": [NUDGE_NOTE],
+    rig.ops.answer_receipt = {"status": "done", "notes": [NUDGE_NOTE], "answer_landed": "hub",
                               "answer_sha": "b" * 40, "message": "done"}
     reply = request(rig)
     click(rig, reply)
@@ -238,10 +240,14 @@ def test_an_unconfirmed_nudge_gets_the_one_recovery(rig):
 
 @pytest.mark.parametrize(("receipt", "says", "recorded"), [
     ({"status": "refused", "message": "a newer question"}, "Refused: a newer question", False),
-    ({"status": "failed", "message": "no window", "answer_sha": "c" * 40, "commands": []},
-     "nudge impossible", True),
-    ({"status": "failed", "message": "push failed", "commands": [{"stdout": "", "stderr": ""}]},
+    ({"status": "failed", "message": "no window", "answer_sha": "c" * 40,
+      "answer_landed": "hub"}, "nudge impossible", True),
+    ({"status": "failed", "message": "push failed", "answer_landed": "no"},
      "nothing recorded", False),
+    ({"status": "failed", "message": "rebase failed", "answer_landed": "local"},
+     "not on the hub", False),
+    ({"status": "failed", "message": "hub unreadable", "answer_landed": "unknown"},
+     "Outcome unknown", False),
     ({"status": "unknown", "message": "check the hub"}, "Outcome unknown", False),
 ])
 def test_each_outcome_is_reported_once(rig, receipt, says, recorded):
@@ -254,13 +260,89 @@ def test_each_outcome_is_reported_once(rig, receipt, says, recorded):
 
 
 def test_a_held_operation_is_sent_again_after_a_restart(rig):
+    """The executor died between holding the approval and reporting it."""
     reply = request(rig)
-    rig.ops.operate = None  # type: ignore[assignment]   # the service is down mid-approval
-    with pytest.raises(TypeError):
-        click(rig, reply)
-    held = list((rig.tmp / "pending").glob("*.json"))
-    assert len(held) == 1
-    del rig.ops.operate                                   # back up
+    real = rig._run
+    rig._run = lambda job: None                           # dies right after holding
+    click(rig, reply)
+    rig._run = real
+    assert len(list((rig.tmp / "pending").glob("*.json"))) == 1
+    assert rig.ops.calls == []
     assert rig.recover() == 1
     assert rig.ops.calls[-1]["operation_id"] == operation_id(CHANNEL, reply["ts"], APPROVER)
     assert list((rig.tmp / "pending").glob("*.json")) == []
+
+
+# --- review fixes ----------------------------------------------------------------------------
+
+def test_the_answer_shown_is_the_answer_recorded(rig):
+    reply = request(rig, "   one indented line   ")
+    assert shown(reply) == "one indented line"
+    click(rig, reply)
+    assert rig.ops.calls[0]["params"]["text"] == "one indented line"
+
+
+def test_a_reconciled_answer_does_not_claim_its_nudge(rig):
+    rig.ops.answer_receipt = {"status": "done", "notes": [NUDGE_NOTE], "answer_landed": "hub",
+                              "answer_sha": "e" * 40, "reconciled": "recorded",
+                              "replayed": True, "message": "recorded"}
+    click(rig, request(rig))
+    outcome = rig.slack.posts[-1]["text"]
+    assert "nudge confirmed" not in outcome and "not known" in outcome
+    assert rig.ops.calls[-1]["operation"] == "answer_nudge"
+
+
+def test_a_skipped_recovery_is_reported_as_skipped(rig):
+    rig.ops.answer_receipt = {"status": "done", "notes": [NUDGE_NOTE], "answer_landed": "hub",
+                              "answer_sha": "b" * 40, "message": "done"}
+    rig.ops.nudge_receipt = {"status": "done", "notes": [], "commands": [],
+                             "message": "'t1' is already unblocked (in_progress); nothing sent"}
+    click(rig, request(rig))
+    outcome = rig.slack.posts[-1]["text"]
+    assert "sent and confirmed" not in outcome and "already unblocked" in outcome
+
+
+def test_an_unavailable_service_at_approval_is_said_and_holds_nothing(rig):
+    reply = request(rig)
+
+    def down(*a, **kw):
+        raise RuntimeError("the operation service is not answering")
+    rig.ops.operate = down  # type: ignore[assignment]
+    click(rig, reply)
+    assert "click Approve again" in rig.slack.posts[-1]["text"]
+    assert list((rig.tmp / "pending").glob("*.json")) == []
+    assert rig.slack.updates == []                        # the button stays
+
+
+def test_an_unavailable_service_at_request_is_said(rig):
+    def down(*a, **kw):
+        raise RuntimeError("the operation service is not answering")
+    rig.ops.answer_context = down  # type: ignore[assignment]
+    request(rig)
+    assert "post the request again" in rig.slack.posts[-1]["text"]
+
+
+def test_a_failed_outcome_post_still_releases_the_held_operation(rig):
+    reply = request(rig)
+    post = rig.slack.post
+
+    def flaky(channel, text, **kw):
+        if text.startswith("Answer recorded"):
+            raise RuntimeError("ratelimited")
+        return post(channel, text, **kw)
+    rig.slack.post = flaky  # type: ignore[method-assign]
+    click(rig, reply)
+    assert list((rig.tmp / "pending").glob("*.json")) == []
+
+
+def test_a_bot_message_from_the_author_is_a_request(rig):
+    reply = request(rig, subtype="bot_message", bot_id="B0FABLE01")
+    assert reply is not None and reply["blocks"] is not None
+
+
+def test_a_bot_message_without_a_user_is_refused_visibly(rig):
+    event = {"type": "message", "subtype": "bot_message", "bot_id": "B0FABLE01",
+             "channel": CHANNEL, "ts": "1850000000.000009", "thread_ts": THREAD,
+             "text": escape(render_request("agimaze", "t1", 7, "x"))}
+    rig.on_message(event)
+    assert "cannot tell which Slack user" in rig.slack.posts[-1]["text"]

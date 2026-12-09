@@ -1,0 +1,24 @@
+# Council routing for the notifier (docs/omegahive_operations.md §2.4), opt-in.
+#
+# Mounts the host's deployment policy read-only so the notifier can read its `council` map
+# (run -> council channel and author seat). Enable it with, in .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.council.yml
+#
+# The policy file must exist on the host. Long-form bind with create_host_path: false, so a
+# missing file fails `up` loudly instead of Docker creating a DIRECTORY at that path, which
+# would break every host tool that reads the policy. Hosts without council routing leave
+# this file out and the notifier runs as before.
+
+services:
+  notifier:
+    environment:
+      OMEGAHIVE_DEPLOYMENT: /etc/omegahive/deployment.json
+    volumes:
+      - type: bind
+        source: ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}
+        target: /etc/omegahive/deployment.json
+        read_only: true
+        bind:
+          create_host_path: false
+          selinux: z

@@ -44,6 +44,13 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+def normalize(text: str) -> str:
+    """The answer as it is recorded, and as the approval executor shows it before approval:
+    a one-line answer without its surrounding whitespace; a multi-line answer without its
+    trailing newlines, every other character kept."""
+    return text.rstrip("\n") if "\n" in text.strip("\n") else text.strip()
+
+
 def format_entry(date: str, text: str, *, question_seq: int) -> str:
     """The `## Answers` entry for one answer, ending in a newline."""
     body = text.rstrip("\n")

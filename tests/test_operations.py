@@ -969,3 +969,65 @@ def test_the_answer_context_and_context_travel_over_the_socket(served):
     assert served.answer_context(RUN, "t1")["latest_question_seq"] == 11
     receipt = served.operate("answer", "op-sx", ANSWER, context={"action_ts": "3.3"})
     assert receipt["context"] == {"action_ts": "3.3"}
+
+
+# --- review fixes: failed answers, unknown retries, reconciled nudges, the approved worker ---
+
+def test_any_failed_answer_that_left_a_local_commit_blocks_a_second(rig):
+    """A failure whose words match no marker ('push failed and rebase failed') can still
+    follow a commit: the evidence decides, not the wording."""
+    runner = rig.ops.runner
+
+    def commit_then_fail(argv, env, timeout):
+        _commit_answer(rig, "op-rebase", push=False)
+        return {**runner(argv, env, timeout), "exit_status": 1, "stdout": "",
+                "stderr": "hive: push failed and rebase failed; resolve /ws by hand\n"}
+    rig.ops.runner = commit_then_fail
+    first = rig.ops.execute("answer", "op-rebase", "cli", ANSWER)
+    assert first["status"] == "failed" and first["answer_landed"] == "local"
+    rig.ops.runner = runner
+    assert rig.ops.execute("answer", "op-again", "cli", ANSWER)["status"] == "refused"
+
+
+def test_the_receipt_says_where_the_answer_landed(rig):
+    assert rig.ops.execute("answer", "op-ok", "cli", ANSWER)["answer_landed"] == "hub"
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": 1, "stdout": "",
+                                                 "stderr": "hive: a refusal\n"}
+    rig.events.append(ev(13, "question.asked", {"text": "again?"}))
+    q = {**ANSWER, "question_seq": 13}
+    assert rig.ops.execute("answer", "op-no", "cli", q)["answer_landed"] == "no"
+
+
+def test_an_unknown_answer_is_reconciled_again_when_asked_again(rig):
+    _stale(rig, "op-unk", status="unknown")
+    _commit_answer(rig, "op-unk")
+    receipt = rig.ops.execute("answer", "op-unk", "cli", ANSWER)
+    assert receipt["status"] == "done" and receipt["reconciled"] == "recorded"
+    assert hive_answers(rig) == []
+
+
+def test_a_reconciled_answer_does_not_claim_its_nudge_and_allows_the_recovery(rig):
+    _stale(rig, "op-crash")
+    _commit_answer(rig, "op-crash")
+    receipt = rig.ops.execute("answer", "op-crash", "cli", ANSWER)
+    assert NUDGE_NOTE in receipt["notes"] and receipt["answer_landed"] == "hub"
+    # the dead run never recorded its worker; the recovery refuses rather than guess
+    rig.seats.live.add("t1")
+    nudge = _renudge(rig, op_id="op-crash.recovery", answer="op-crash")
+    assert nudge["status"] == "refused" and "worker" in nudge["message"]
+
+
+def test_an_answer_approved_for_one_worker_is_refused_for_another(rig):
+    receipt = rig.ops.execute("answer", "op-w", "cli", {**ANSWER, "expected_owner": "w-old"})
+    assert receipt["status"] == "refused" and "w-old" in receipt["message"]
+    assert hive_answers(rig) == []
+    ok = rig.ops.execute("answer", "op-w2", "cli", {**ANSWER, "expected_owner": "w-t1"})
+    assert ok["status"] == "done"
+
+
+def test_the_service_normalizes_an_answer_as_the_executor_shows_it(rig):
+    from omegahive.answer_block import normalize
+    assert normalize("  one line  ") == "one line"
+    assert normalize("\nfirst\n  second\n\n") == "\nfirst\n  second"

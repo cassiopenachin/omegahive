@@ -500,3 +500,43 @@ def test_an_unblock_is_not_worker_attention_for_an_unmapped_run(tmp_path):
     spine.add(unblocked(1, {"question_seq": 1}, run="plnbench"))
     r.poll_once()
     assert slack.to(NOTIFY) == []
+
+
+# --- review fixes: run isolation, current channel, checkpoint after a continuation ---------
+
+def test_a_relayed_continuation_is_not_posted_again_after_a_later_failure(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    _answered_question(r, spine)
+    spine.add(unblocked(3, {"question_seq": 1}))
+    spine.add(question(4))
+    # the continuation posts; the question after it fails, transiently
+    slack.replies = [None, {"ok": False, "error": "ratelimited"}]
+    with pytest.raises(SlackError):
+        r.poll_once()
+    continued = [m for m in slack.to("C0AGIMAZE1") if "continued" in m["text"]]
+    r.poll_once()
+    assert [m for m in slack.to("C0AGIMAZE1") if "continued" in m["text"]] == continued
+
+
+def test_a_continuation_goes_only_to_the_runs_current_channel(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    _answered_question(r, spine)
+    r._council["agimaze"] = {**r._council["agimaze"], "channel": "C0MOVEDTO1"}
+    before = len(slack.requests)
+    spine.add(unblocked(3, {"question_seq": 1}))
+    r.poll_once()
+    assert len(slack.requests) == before
+
+
+def test_one_runs_transient_failure_does_not_hold_up_another(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    spine.add(question(1), question(2, run="omegahive"))
+    slack.replies = [{"ok": False, "error": "ratelimited"}]     # agimaze's post, first
+    with pytest.raises(SlackError):
+        r.poll_once()
+    assert slack.to("C0OMEGA001")                               # omegahive still delivered
+    r.poll_once()
+    assert slack.to("C0AGIMAZE1")                               # and agimaze retried

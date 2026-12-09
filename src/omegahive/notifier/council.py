@@ -115,13 +115,21 @@ class CouncilRouter:
 
     def poll_once(self) -> int:
         """Route every mapped run's new attention events. Returns how many were handled.
-        A transient Slack failure raises, leaving that run's cursor at the last event
-        handled."""
+        A transient failure on one run leaves that run's cursor at the last event handled
+        and does not hold up the others; the first such failure is raised after every run
+        has had its turn, so the service logs it and the next tick retries."""
         handled = 0
+        failure: Exception | None = None
         for run_id in sorted(self._council):
-            handled += self._follow(run_id)
+            try:
+                handled += self._follow(run_id)
+            except Exception as exc:  # noqa: BLE001 — re-raised below, after the other runs
+                log.warning("council: run %s deferred: %s", run_id, exc)
+                failure = failure or exc
         for run_id in sorted(self._unmapped - self._reported_unmapped):
             self._check_unmapped(run_id)
+        if failure is not None:
+            raise failure
         return handled
 
     def _follow(self, run_id: str) -> int:
@@ -147,6 +155,10 @@ class CouncilRouter:
                 if history is None:
                     history = list(self._reader.read(run_id, None, None).events)
                 self._relay_unblock(run_id, event, history)
+                # Checkpointed like a trigger: a later failure in this poll must not post
+                # the continuation again.
+                self._runs[run_id] = {"cursor": event.seq, "generation": view.generation}
+                self._save()
             elif self._is_trigger(event):
                 if history is None:
                     history = list(self._reader.read(run_id, None, None).events)
@@ -270,7 +282,11 @@ class CouncilRouter:
         then still reads "continuation not yet observed"."""
         seq = e.payload.get("question_seq")
         thread = self._threads.get(f"{run_id}/{e.task_id}")
-        if not isinstance(seq, int) or thread is None:
+        entry = self._council.get(run_id)
+        # Only into the run's current council: a thread recorded in a channel the run no
+        # longer maps to is not followed.
+        if not isinstance(seq, int) or thread is None or entry is None \
+                or thread.get("channel") != entry["channel"]:
             return
         before = [h for h in history if h.task_id == e.task_id and (h.seq or 0) < (e.seq or 0)]
         asked = next((h for h in before if h.seq == seq and h.event_type == "question.asked"),
