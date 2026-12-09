@@ -359,7 +359,40 @@ class Operations:
         if latest is None or params.get("question_seq") != latest:
             raise Refused(f"this answer is for question {params.get('question_seq')}, but the "
                           f"task's latest question is {latest}; reload and answer that one")
+        self._refuse_a_second_answer(run, task, latest, receipt["operation_id"])
         return [[self._script("hive-answer"), task, text]]
+
+    def _refuse_a_second_answer(self, run: str, task: str, question_seq: int,
+                                operation_id: str) -> None:
+        """One recorded answer per question, whichever surface asks. Runs under the task
+        lock. The task stays blocked and the question stays the latest until the worker
+        unblocks, and indefinitely after an unconfirmed nudge, so the D6 checks alone admit
+        a second answer. Two records can show the first one: the spine's answer event, and
+        an earlier answer receipt for the same question. The receipt counts whatever its
+        status except refused, because the spine emit in hive-answer is not fatal and an
+        exit 1 can follow an answer already committed and pushed. Replay of the original
+        operation never reaches here; it returns its receipt first."""
+        for e in self._events(run, task):
+            if e.event_type == "task.reported" and e.payload.get("kind") == "answer" \
+                    and e.payload.get("question_seq") == question_seq:
+                raise Refused(f"question {question_seq} already has a recorded answer "
+                              f"(event {e.seq}); a question takes one answer")
+        for path in sorted(self.receipts.glob("*.json")):
+            if path.stem == operation_id:
+                continue
+            try:
+                other = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            request = other.get("request") or {}
+            asked = request.get("params") or {}
+            if request.get("operation") == "answer" and other.get("status") != "refused" \
+                    and (asked.get("run"), asked.get("task"), asked.get("question_seq")) \
+                    == (run, task, question_seq):
+                raise Refused(f"question {question_seq} already has a recorded answer "
+                              f"(operation {path.stem}, {other.get('status')}); a question "
+                              "takes one answer. Check the order's '## Answers' before "
+                              "doing anything by hand")
 
     def _prepare_resume(self, run: str, task: str, params: Mapping[str, Any], board: Board,
                    receipt: dict[str, Any]) -> list[list[str]]:

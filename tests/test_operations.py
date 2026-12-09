@@ -194,6 +194,80 @@ def test_an_answer_whose_nudge_is_unconfirmed_is_done_with_the_warning_as_a_note
     assert receipt["notes"] == [NUDGE_NOTE]
 
 
+# --- one recorded answer per question ----------------------------------------------------
+# The task stays blocked, and the question stays the latest, until the worker emits
+# task.unblocked, and indefinitely after an unconfirmed nudge. Those two checks alone let a
+# second answer to the same question through under a new operation id.
+
+ANSWER = {"run": RUN, "task": "t1", "question_seq": 11, "text": "use X"}
+
+
+def test_a_question_answered_on_the_spine_takes_no_second_answer(rig):
+    rig.events.append(ev(13, "task.reported",
+                         {"kind": "answer", "ref": "o.md@abc", "question_seq": 11}, actor=HUMAN))
+    receipt = rig.ops.execute("answer", "op-second", "cli", ANSWER)
+    assert receipt["status"] == "refused", receipt
+    assert "already has a recorded answer" in receipt["message"]
+    assert rig.calls == []
+
+
+def test_an_answer_to_an_earlier_question_does_not_block_the_latest(rig):
+    rig.events.append(ev(13, "task.reported",
+                         {"kind": "answer", "ref": "o.md@abc", "question_seq": 4}, actor=HUMAN))
+    assert rig.ops.execute("answer", "op-latest", "cli", ANSWER)["status"] == "done"
+
+
+@pytest.mark.parametrize("exit_status", [0, 3, 1])
+def test_a_second_operation_cannot_answer_the_same_question(rig, exit_status):
+    """Before task.unblocked the spine may not show the answer yet (its emit is non-fatal),
+    and exit 1 can follow a recorded answer, so any earlier answer operation that ran
+    blocks a second one, whatever its exit."""
+    runner = rig.ops.runner
+    rig.ops.runner = lambda argv, env, timeout: {**runner(argv, env, timeout),
+                                                 "exit_status": exit_status}
+    rig.ops.execute("answer", "op-first", "cli", ANSWER)
+    rig.ops.runner = runner
+    receipt = rig.ops.execute("answer", "op-other", "web",
+                              {**ANSWER, "text": "use Y"}, login="me@example.com")
+    assert receipt["status"] == "refused", receipt
+    assert "op-first" in receipt["message"]
+    assert [a for a in argvs(rig) if a[0].endswith("hive-answer")] == [
+        ["/opt/hive/scripts/hive-answer", "t1", "use X"]]
+
+
+def test_a_refused_answer_leaves_the_question_open(rig):
+    rig.ops.execute("answer", "op-stale", "cli", {**ANSWER, "question_seq": 4})
+    assert rig.ops.execute("answer", "op-good", "cli", ANSWER)["status"] == "done"
+
+
+def test_replaying_the_first_answer_still_returns_its_receipt(rig):
+    first = rig.ops.execute("answer", "op-first", "cli", ANSWER)
+    again = rig.ops.execute("answer", "op-first", "cli", ANSWER)
+    assert again["replayed"] is True and again["status"] == first["status"] == "done"
+
+
+def test_concurrent_answers_to_one_question_record_one(rig):
+    runner = rig.ops.runner
+
+    def slow(argv, env, timeout):
+        time.sleep(0.2)
+        return runner(argv, env, timeout)
+
+    rig.ops.runner = slow
+    results: dict[str, dict] = {}
+
+    def go(op_id, text):
+        results[op_id] = rig.ops.execute("answer", op_id, "cli", {**ANSWER, "text": text})
+
+    threads = [threading.Thread(target=go, args=(f"op-c{i}", f"answer {i}")) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r["status"] for r in results.values()) == ["done", "refused", "refused"]
+    assert len([a for a in argvs(rig) if a[0].endswith("hive-answer")]) == 1
+
+
 def test_exit_3_from_any_other_script_is_still_a_failure(rig):
     post_result(rig)
     runner = rig.ops.runner
