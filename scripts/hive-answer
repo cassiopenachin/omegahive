@@ -98,6 +98,26 @@ FILE="$OPS_WS/$REL"
 PROJECT=$(project_from_order "$REL")
 load_project_conf "$PROJECT"
 
+# The task's newest question, as the spine has it. The answer is reported against it.
+latest_question_seq() {
+  hive report "$RUN" --json 2>/dev/null | jq -r --arg t "$TASK" '
+    [ .[] | select(.event_type == "question.asked" and .task_id == $t) | .seq ]
+    | max // empty'
+}
+
+# A caller that validated the answer against one question names it (the operation service
+# does). If a newer question has arrived since, the answer is not credited to it: refuse
+# before anything is appended, committed or reported.
+QUESTION_SEQ=""
+if [ -z "$RESUME_ONLY" ] && [ -n "${HIVE_QUESTION_SEQ:-}" ]; then
+  [[ "$HIVE_QUESTION_SEQ" =~ ^[0-9]+$ ]] \
+    || die "HIVE_QUESTION_SEQ must be a question's sequence number, got '$HIVE_QUESTION_SEQ'"
+  LATEST_SEQ=$(latest_question_seq) || LATEST_SEQ=""
+  [ "$LATEST_SEQ" = "$HIVE_QUESTION_SEQ" ] \
+    || die "this answer was checked against question $HIVE_QUESTION_SEQ, but the task's latest question is ${LATEST_SEQ:-unknown}; nothing was written"
+  QUESTION_SEQ="$HIVE_QUESTION_SEQ"
+fi
+
 if [ -n "$RESUME_ONLY" ]; then
   # No answer, no commit, no push: the order is untouched. All the append-only,
   # reachable-sha and publication checks below exist to protect an answer that is about
@@ -203,9 +223,9 @@ fi
 # Not fatal: the answer is already on the hub, and refusing here would leave the worker
 # un-nudged over a missing record. The warning names the one command that records it.
 if [ -z "$RESUME_ONLY" ]; then
-  QUESTION_SEQ=$( hive report "$RUN" --json 2>/dev/null | jq -r --arg t "$TASK" '
-    [ .[] | select(.event_type == "question.asked" and .task_id == $t) | .seq ]
-    | max // empty' ) || QUESTION_SEQ=""
+  if [ -z "$QUESTION_SEQ" ]; then
+    QUESTION_SEQ=$(latest_question_seq) || QUESTION_SEQ=""
+  fi
   answer_payload=$(jq -cn --arg r "$REL@$ANSWER_SHA" --arg q "$QUESTION_SEQ" \
     '{ref:$r, kind:"answer"} + (if $q == "" then {} else {question_seq: ($q | tonumber)} end)')
   answer_payload=$(decided "$answer_payload")

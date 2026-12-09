@@ -171,6 +171,10 @@ class Operations:
             try:
                 commands = check(run, task, params, board, receipt)
                 env = self._env(operation_id)
+                if operation == "answer":
+                    # hive-answer re-checks it before writing, so a question that arrives
+                    # between this check and the emit is never credited with this answer.
+                    env["HIVE_QUESTION_SEQ"] = str(params["question_seq"])
                 for argv in commands:
                     result = self.runner(argv, env, self.timeout)
                     receipt["commands"].append(result)

@@ -197,10 +197,7 @@ def test_an_answer_whose_nudge_is_unconfirmed_is_done_with_the_warning_as_a_note
 # --- one recorded answer per question ----------------------------------------------------
 # The task stays blocked, and the question stays the latest, until the worker emits
 # task.unblocked, and indefinitely after an unconfirmed nudge. Those two checks alone let a
-# second answer to the same question through under a new operation id.
-
-ANSWER = {"run": RUN, "task": "t1", "question_seq": 11, "text": "use X"}
-
+# second answer to the same question through under a new operation id. (ANSWER is below.)
 
 def test_a_question_answered_on_the_spine_takes_no_second_answer(rig):
     rig.events.append(ev(13, "task.reported",
@@ -233,6 +230,19 @@ def test_a_second_operation_cannot_answer_the_same_question(rig, exit_status):
     assert "op-first" in receipt["message"]
     assert [a for a in argvs(rig) if a[0].endswith("hive-answer")] == [
         ["/opt/hive/scripts/hive-answer", "t1", "use X"]]
+
+
+def test_the_answer_script_is_told_which_question_was_validated(rig):
+    rig.ops.execute("answer", "op-q", "cli", ANSWER)
+    ((argv, env),) = rig.calls
+    assert env["HIVE_QUESTION_SEQ"] == "11"
+
+
+def test_only_an_answer_names_a_question(rig):
+    rig.seats.live.add("t1")
+    rig.ops.execute("resume", "op-r", "cli", {"run": RUN, "task": "t1", "reason": "poke"})
+    ((argv, env),) = rig.calls
+    assert "HIVE_QUESTION_SEQ" not in env
 
 
 def test_a_refused_answer_leaves_the_question_open(rig):
@@ -535,7 +545,8 @@ def test_the_wrapper_sees_the_decision_and_only_the_allow_listed_environment(rig
     assert env["HIVE_DECISION_REF"] == "op-e1"
     assert env["OPENROUTER_API_KEY"] == "k-123"            # the policy's env_file
     assert set(env) == {"PATH", "HOME", "XDG_RUNTIME_DIR", "OPENROUTER_API_KEY", "OTHER",
-                        "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF"}
+                        "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF",
+                        "HIVE_QUESTION_SEQ"}
 
 
 def test_the_receipt_holds_what_was_run_and_the_status_either_side(rig, tmp_path):

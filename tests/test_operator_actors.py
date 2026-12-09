@@ -84,7 +84,8 @@ def rig(tmp_path):
 
     env = {**os.environ, "HIVE_CLI_CMD": str(cli), "OPS_WS": str(ws),
            "HIVE_TMUX_SESSION": "hive", "PATH": f"{shims}:{os.environ['PATH']}"}
-    for name in ("HIVE_RUN_ID", "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF"):
+    for name in ("HIVE_RUN_ID", "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF",
+                 "HIVE_QUESTION_SEQ"):
         env.pop(name, None)
 
     def run(script: str, status: str, *args: str, **extra: str):
@@ -287,6 +288,23 @@ def test_an_answer_is_reported_against_the_latest_question(answer_rig, tmp_path)
     payload = json.loads(emit["payload"])
     assert payload == {"ref": f"projects/p/orders/2026-01-01-t1.md@{_answer_head(tmp_path)}",
                        "kind": "answer", "question_seq": 5}
+
+
+def test_an_answer_names_the_question_it_was_validated_against(answer_rig, tmp_path):
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="5")
+    assert proc.returncode == 0, proc.stderr
+    (emit,) = emits
+    assert json.loads(emit["payload"])["question_seq"] == 5
+
+
+def test_an_answer_validated_against_an_older_question_writes_nothing(answer_rig, tmp_path):
+    """The caller checked question 3; a newer question has arrived since. The answer is not
+    credited to the newer one: nothing is appended, committed or reported."""
+    before = _answer_head(tmp_path)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="3")
+    assert proc.returncode == 1
+    assert "latest question is 5" in proc.stderr
+    assert emits == [] and _answer_head(tmp_path) == before
 
 
 def test_a_decided_answer_carries_both_fields(answer_rig):
