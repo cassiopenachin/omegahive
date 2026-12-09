@@ -293,6 +293,9 @@ services:
       # notifier.env) or telegram (reads TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID). Rollback to
       # Telegram is OMEGAHIVE_NOTIFIER_TRANSPORT=telegram in .env and a notifier restart.
       OMEGAHIVE_NOTIFIER_TRANSPORT: ${OMEGAHIVE_NOTIFIER_TRANSPORT:-slack}
+      # The deployment policy, read for its `council` map (run -> council channel and author
+      # seat). Mounted read-only below; with no map in it, nothing is routed to councils.
+      OMEGAHIVE_DEPLOYMENT: /etc/omegahive/deployment.json
     env_file:
       # OMEGAHIVE_DATABASE_URL (the read path) plus the shared portfolio run cut
       # (OMEGAHIVE_PORTFOLIO_EXCLUDE / OMEGAHIVE_ACTIVE_WINDOW_DAYS).
@@ -319,6 +322,9 @@ services:
       # rootless Podman gives each container a unique MCS category and a *new* notifier
       # instance is denied read/write to the previous one's state file (restart breaks).
       - omegahive-notifier:/var/lib/omegahive/notifier:z   # persisted per-run read cursors
+      # The host's deployment policy, read-only (the council map). The file must exist on
+      # the host; an empty object `{}` is a valid policy with no council routing.
+      - ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}:/etc/omegahive/deployment.json:ro,z
 
   # Containerized backup: pg_dump of the log store from the pinned postgres image
   # (deployment spec §4/§5). `profiles: [ops]` keeps it out of a plain `up`; the

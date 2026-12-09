@@ -565,15 +565,29 @@ def notify_cmd(
         window_days=window_days,
         exclude=globs,
     )
-    sender: TelegramClient | Transport = (
-        SlackTransport(SlackClient(slack_token, slack_channel), store, ui_base_url)
-        if transport == "slack"
-        else TelegramClient(token, chat_id, api_base=api_base)
-    )
+    council = None
+    if transport == "slack":
+        client = SlackClient(slack_token, slack_channel)
+        sender: TelegramClient | Transport = SlackTransport(client, store, ui_base_url)
+        # Council routing reads the deployment policy's `council` map (mounted read-only
+        # into the container). No map, no routing; an invalid policy stops the notifier
+        # here, naming the field, rather than routing on a guess.
+        from .deployment import DeploymentError, resolve
+        from .notifier.council import router_from_policy
+        try:
+            policy = resolve(os.environ)
+        except DeploymentError as exc:
+            console.print(f"notifier: invalid deployment policy: {exc}", highlight=False)
+            raise typer.Exit(code=1) from None
+        council = router_from_policy(reader, client, store, policy,
+                                     notifications_channel=slack_channel,
+                                     ui_base_url=ui_base_url)
+    else:
+        sender = TelegramClient(token, chat_id, api_base=api_base)
     NotifierService(
         reader, sender, store,
         batch_threshold=batch_threshold, heartbeat_hour=heartbeat_hour,
-        ui_base_url=ui_base_url,
+        ui_base_url=ui_base_url, council=council,
     ).run(interval)
 
 

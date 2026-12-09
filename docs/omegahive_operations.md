@@ -98,6 +98,24 @@ Set `OMEGAHIVE_UI_BASE_URL` to whatever origin+prefix your own devices use to re
 
 The board's cut, not a second opinion: a run in the spine's registry with real wall-clock activity inside `OMEGAHIVE_ACTIVE_WINDOW_DAYS` (default 7) that does not match `OMEGAHIVE_PORTFOLIO_EXCLUDE` (default `tooling-drill-*`, so drill debris never pages). `omegahive notify --days N` / `--exclude <globs>` override per invocation. **A run the notifier has never seen arms at its head** — it is never paged for a backlog that predates their meeting. A run that falls out of the window **keeps its cursor**: it left because it went quiet, so the cursor is already at its head and resuming replays nothing, while forgetting it would swallow the first question asked when the project wakes up. Its open blocks leave the heartbeat with it, though — the message shows exactly the cut it claims.
 
+### 2.4 Council routing
+
+When the deployment policy (`deployment.json`) carries a `council` map, the notifier also routes worker attention to each project's council channel, mentioning the project's author seat so the seat wakes without the operator relaying it:
+
+```json
+"council": {
+  "agimaze": {"channel": "C0CGP5HA34Z", "author": "U0…"}
+}
+```
+
+Keys are run IDs; `channel` is the council channel's Slack ID and `author` the author seat's Slack **user** ID (never a display name). With no map, nothing is routed and the private channel behaves exactly as before.
+
+- **What goes:** a question, a block, and a submitted result report. A result is "ready for council review", never accepted. A replayed report (the same path at the same commit, a short sha matching a full one) posts nothing; the same path at a new commit is a revision and wakes the seat again.
+- **One council thread per task.** The first notice opens it, linking the task page and the task's private notification thread; every later notice replies in it. A new question, a standalone block and a new result mention the author seat; a block posted while the task has an unanswered question does not, because the question already woke the seat.
+- **Failures.** A transient Slack error retries from the router's own cursor, separate from the private notices. A permanent one (`not_in_channel`, `channel_not_found`, …) is posted as a fault in the notifications channel, and logged if that post fails too. A run the notifier follows with no mapping is reported there once. If Slack reports a thread's root gone, one replacement thread is opened, linking the old one.
+- **What it needs:** the notifier's bot invited to each mapped council channel, the policy file mounted into the container (compose mounts `${OMEGAHIVE_DEPLOYMENT:-~/.config/omegahive/deployment.json}` read-only; the file must exist, and `{}` is a valid policy with no routing), and, in the council room's gateway, the notifier's bot user added to the author seat's `users` list for that channel, so its mentions wake that seat and nobody else.
+- **Rollback:** remove the `council` map (or an entry) and restart the notifier. Its state under `council` in the state file may stay; it is delivery metadata, not a record.
+
 ## 3. The launch / answer / close / abandon loop
 
 The README's worked example spells out the raw emits per hat. Day to day the operator drives four shell wrappers in `scripts/` — one command per judgment (launch, answer, close, abandon), which is the whole point of the loop the hive is built around. They are thin front-ends over `emit` / `board-view` / `report`; the same trust model applies (loopback tool, authority not identity). Put `scripts/` on `PATH` (or symlink the four commands into `~/bin`). They need `git`, `jq` and `tmux` on the host, plus whatever CLI coding agent the worker pane runs.
@@ -190,3 +208,4 @@ Both accept `HIVE_SPINE_JSON=<dump>` in place of the live read, which is how `sc
 
 - 2026-08-01 — v1. Created by the README restructure. The notifier (§2), the launch / answer / close loop (§3), `project.conf` (§4), and the metrics/scoring instruments (§5) moved here from `README.md`, which now carries a pointer; that prose is unchanged apart from three deliberate edits — host-specific examples made placeholder-shaped (`ssh <host>`), deployment-#0 arrangements labeled as such, and references to workspace-side protocol files restated as "your workspace's protocol", because this repo ships the bootstrap, not the doctrine. Six passages are **new**, each describing behaviour that already shipped but was documented nowhere: §1's which-surface-needs-the-workspace table and the four `export` lines; the host tooling the loop needs (`git`, `jq`, `tmux`); the compose command baked into an issued emit wrapper; the `compose config` token-leak caution; the `OMEGA_DIR` refusal; and §6.
 - 2026-10-06 — §2: Slack as the default transport, one thread per task, Telegram selectable; `question.asked` and cancellations page.
+- 2026-12-09 — §2.4 added: council routing from the deployment policy's `council` map.
