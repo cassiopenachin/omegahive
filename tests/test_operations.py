@@ -575,6 +575,53 @@ def test_a_web_request_needs_the_policys_login(rig, login):
     assert rig.calls == []
 
 
+# --- the Slack surface: the approval executor, on behalf of the approving Slack user --------
+
+APPROVER = "U0APPROVER1"
+
+
+def _slack(rig, user=APPROVER):
+    rig.deployment["authority"]["slack"] = {"team": None, "channel": None, "user": user}
+
+
+def test_the_policys_slack_user_may_answer_through_the_executor(rig):
+    _slack(rig)
+    receipt = rig.ops.execute("answer", "op-sl1", "slack", ANSWER, login=APPROVER)
+    assert receipt["status"] == "done", receipt
+
+
+@pytest.mark.parametrize("login", [None, "U0SOMEONE99"])
+def test_a_slack_request_needs_the_policys_slack_user(rig, login):
+    _slack(rig)
+    with pytest.raises(Refused, match="slack.user"):
+        rig.ops.execute("answer", "op-sl2", "slack", ANSWER, login=login)
+    assert rig.calls == []
+
+
+def test_the_receipt_keeps_the_approving_slack_user(rig, tmp_path):
+    _slack(rig)
+    rig.ops.execute("answer", "op-sl5", "slack", ANSWER, login=APPROVER)
+    receipt = json.loads((tmp_path / "receipts" / "op-sl5.json").read_text())
+    assert receipt["login"] == APPROVER
+
+
+def test_no_slack_user_in_the_policy_means_no_slack_surface(rig):
+    _slack(rig, user=None)
+    with pytest.raises(Refused, match="slack.user"):
+        rig.ops.execute("answer", "op-sl3", "slack", ANSWER, login=None)
+
+
+@pytest.mark.parametrize("operation", ["launch", "close", "merge", "abandon", "resume"])
+def test_the_slack_surface_may_only_answer(rig, operation):
+    """The executor's authority is the answer and the one recovery the council settles.
+    Until that recovery is defined, nothing else passes, whatever the parameters."""
+    _slack(rig)
+    with pytest.raises(Refused, match="slack surface"):
+        rig.ops.execute(operation, "op-sl4", "slack",
+                        {"run": RUN, "task": "t1", "reason": "x"}, login=APPROVER)
+    assert rig.calls == []
+
+
 def test_the_policys_login_may_operate_from_the_web(rig):
     receipt = rig.ops.execute("answer", "op-w2", "web", ANSWER, login="me@example.com")
     assert receipt["status"] == "done"

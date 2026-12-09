@@ -67,6 +67,10 @@ class Refused(Exception):
     """The operation was not run; the message says why, for the human, verbatim."""
 
 
+# What the Slack approval executor may request. Nothing else, whatever its parameters.
+SLACK_OPERATIONS = frozenset({"answer"})
+
+
 class Forbidden(Refused):
     """Not run because the asker may not operate the hive at all (D8)."""
 
@@ -146,7 +150,7 @@ class Operations:
             raise Refused(f"unknown operation '{operation}'")
         if not _ID.fullmatch(operation_id or ""):
             raise Refused("operation id must match [A-Za-z0-9._-]{1,100}")
-        self._authorize(surface, login)
+        self._authorize(surface, login, operation)
         request = {"operation": operation, "surface": surface,
                    "params": {k: params[k] for k in sorted(params)}}
         run, task = self._target(operation, params)
@@ -157,7 +161,7 @@ class Operations:
             receipt: dict[str, Any] = {
                 "operation_id": operation_id, "request": request, "run": run, "task": task,
                 "actor": self.d["operator_actor"], "started_at": _now(), "commands": [],
-                "notes": [],
+                "notes": [], "login": login,
             }
             path = self.receipts / f"{operation_id}.json"
             self.receipts.mkdir(parents=True, exist_ok=True)
@@ -212,8 +216,19 @@ class Operations:
             tmp.replace(path)
             return receipt
 
-    def _authorize(self, surface: str, login: str | None) -> None:
+    def _authorize(self, surface: str, login: str | None, operation: str) -> None:
         if surface == "cli":
+            return
+        if surface == "slack":
+            # The approval executor, a local process, verified the Slack interaction and
+            # names the Slack user who approved. Only the policy's user may approve, and
+            # only an answer: the executor's one recovery is added when it is defined.
+            expected = (self.d["authority"].get("slack") or {}).get("user")
+            if not expected or login != expected:
+                raise Forbidden("this Slack user may not operate the hive "
+                                "(policy authority.slack.user)")
+            if operation not in SLACK_OPERATIONS:
+                raise Forbidden(f"the slack surface may not request '{operation}'")
             return
         if surface == "web":
             expected = self.d["authority"]["web_login"]
