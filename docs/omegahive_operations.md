@@ -156,7 +156,7 @@ The approval executor turns an author seat's answer into a recorded answer with 
 
 **Setup.**
 
-- **The Slack app:** Socket Mode on, with an app-level token (`connections:write`). Bot scopes `chat:write`, `channels:history` and `groups:history`. Event subscriptions `message.channels` and `message.groups`. Interactivity on (Socket Mode needs no request URL). Install it to the workspace and invite its bot to each mapped council channel.
+- **The Slack app:** create it from `deploy/executor/slack-app-manifest.json`. Socket Mode on, with an app-level token (`connections:write`). Bot scopes `chat:write`, `channels:history` and `groups:history`. Event subscriptions `message.channels` and `message.groups`. Interactivity on (Socket Mode needs no request URL). Install it to the workspace and invite its bot to each mapped council channel.
 - **Tokens:** `~/.config/omegahive/secrets/executor.env`, mode 0600, holding `SLACK_EXECUTOR_BOT_TOKEN` (xoxb-) and `SLACK_EXECUTOR_APP_TOKEN` (xapp-). Never in the policy, argv, Slack or a report.
 - **Policy:** `authority.slack.user` (the approver's Slack user ID), optionally `authority.slack.team`, the `council` map (§2.4), and `notifier_state`, the notifier's state file on the host. The default is the rootless-podman volume path `~/.local/share/containers/storage/volumes/omegahive_omegahive-notifier/_data/cursor.json`.
 - **Unit:** copy `deploy/systemd/omegahive-executor.service` to `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now omegahive-executor`. Missing configuration stops it at start with the names of what is missing.
