@@ -29,6 +29,7 @@ class OperationRequest(BaseModel):
     surface: str = "cli"          # "web" when the UI forwards a verified login
     login: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+    context: dict[str, Any] = Field(default_factory=dict)   # evidence, not identity
 
 
 def build_app(ops: Operations) -> FastAPI:
@@ -42,12 +43,17 @@ def build_app(ops: Operations) -> FastAPI:
     def operate(operation: str, request: OperationRequest) -> JSONResponse:
         try:
             receipt = ops.execute(operation, request.operation_id, request.surface,
-                                  request.params, login=request.login)
+                                  request.params, login=request.login,
+                                  context=request.context)
         except Forbidden as exc:
             return JSONResponse({"status": "forbidden", "message": str(exc)}, status_code=403)
         except Refused as exc:
             return JSONResponse({"status": "refused", "message": str(exc)}, status_code=409)
         return JSONResponse(receipt)
+
+    @app.get("/answer-context/{run}/{task}")
+    def answer_context(run: str, task: str) -> dict[str, Any]:
+        return ops.answer_context(run, task)
 
     @app.get("/tail/{task}")
     def tail(task: str) -> dict[str, Any]:
@@ -113,10 +119,14 @@ class OpsClient:
         return body
 
     def operate(self, operation: str, operation_id: str, params: Mapping[str, Any], *,
-                surface: str = "cli", login: str | None = None) -> dict[str, Any]:
+                surface: str = "cli", login: str | None = None,
+                context: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self._call("POST", f"/operations/{operation}", json={
             "operation_id": operation_id, "surface": surface, "login": login,
-            "params": dict(params)})
+            "params": dict(params), "context": dict(context or {})})
+
+    def answer_context(self, run: str, task: str) -> dict[str, Any]:
+        return self._call("GET", f"/answer-context/{run}/{task}", timeout=30)
 
     def tail(self, task: str) -> list[str] | None:
         lines: list[str] | None = self._call("GET", f"/tail/{task}", timeout=15)["lines"]

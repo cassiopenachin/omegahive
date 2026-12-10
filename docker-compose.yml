@@ -319,6 +319,8 @@ services:
       # rootless Podman gives each container a unique MCS category and a *new* notifier
       # instance is denied read/write to the previous one's state file (restart breaks).
       - omegahive-notifier:/var/lib/omegahive/notifier:z   # persisted per-run read cursors
+      # Council routing is opt-in: docker-compose.council.yml mounts the host's deployment
+      # policy here. Without it the notifier reads no policy and routes nothing to councils.
 
   # Containerized backup: pg_dump of the log store from the pinned postgres image
   # (deployment spec §4/§5). `profiles: [ops]` keeps it out of a plain `up`; the

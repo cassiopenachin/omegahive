@@ -10,6 +10,7 @@
 # Two subcommands are served here rather than by a script:
 #   hive deployment [--get FIELD | --json]   print the resolved deployment policy
 #   hive ops ...                             the operation service's CLI face (S3 part B)
+#   hive executor serve                      the Slack approval executor (M3)
 
 set -euo pipefail
 
@@ -19,7 +20,7 @@ PARSER="$HERE/../src/omegahive/deployment.py"
 die() { echo "hive: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -29,13 +30,13 @@ SUB="$1"; shift
 case "$SUB" in
   -h|--help|help) usage ;;
   deployment) exec python3 -I "$PARSER" "$@" ;;
-  ops)
+  ops|executor)
     # The operation service and its client are Python with the project's dependencies, so
     # they run through uv in the checkout the policy names: `hive ops serve` is what the
     # user unit runs, and every other `hive ops` is a client of that service's socket.
     CODE_ROOT=$(python3 -I "$PARSER" --get code_root) \
       || die "cannot resolve code_root from the deployment policy (above)"
-    exec uv run --quiet --frozen --project "$CODE_ROOT" omegahive ops "$@" ;;
+    exec uv run --quiet --frozen --project "$CODE_ROOT" omegahive "$SUB" "$@" ;;
 esac
 
 # Operator commands only: no path, no dot (the sourced library and the drills carry one),

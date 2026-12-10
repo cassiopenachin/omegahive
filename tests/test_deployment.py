@@ -242,3 +242,56 @@ def test_check_11b_names_the_entry_point(tmp_path):
     assert "[FAIL] 11b." in out
     missing = out.splitlines()[0].split(": ", 1)[1].split()
     assert "hive" in missing
+
+
+# --- the council map: which council channel and author seat each run's attention goes to ---
+
+COUNCIL = {"agimaze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA"},
+           "omegahive": {"channel": "C0CHG32UGUT", "author": "U0BBBBBBBBB"}}
+
+
+def test_no_council_map_means_no_council_routing(tmp_path):
+    assert resolve(ENV, tmp_path / "absent.json")["council"] == {}
+
+
+def test_the_council_map_is_kept_whole_per_run(tmp_path):
+    values = resolve(ENV, _write(tmp_path, {"council": COUNCIL}))
+    assert values["council"] == COUNCIL
+
+
+@pytest.mark.parametrize(
+    "council",
+    [
+        {"agimaze": {"channel": "C0CGP5HA34Z"}},                                # no author
+        {"agimaze": {"channel": "#agi-maze", "author": "U0AAAAAAAAA"}},         # a name, not an ID
+        {"agimaze": {"channel": "C0CGP5HA34Z", "author": "Fable"}},             # a name, not an ID
+        {"agimaze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA", "x": 1}},
+        {"agi maze": {"channel": "C0CGP5HA34Z", "author": "U0AAAAAAAAA"}},      # run charset
+        {"agimaze": "C0CGP5HA34Z"},
+        ["agimaze"],
+    ],
+)
+def test_an_invalid_council_map_names_the_field(tmp_path, council):
+    with pytest.raises(DeploymentError) as exc:
+        resolve(ENV, _write(tmp_path, {"council": council}))
+    assert exc.value.field.startswith("council")
+
+
+def test_the_notifier_state_defaults_to_the_notifier_volume_and_may_be_set(tmp_path):
+    from omegahive.deployment import resolve
+    home = str(tmp_path)
+    default = resolve({"HOME": home, "OMEGAHIVE_DEPLOYMENT": str(tmp_path / "none.json")})
+    assert default["notifier_state"] == (f"{home}/.local/share/containers/storage/volumes/"
+                                         "omegahive_omegahive-notifier/_data/cursor.json")
+    policy = tmp_path / "d.json"
+    policy.write_text(json.dumps({"notifier_state": "/srv/notifier/cursor.json"}))
+    assert resolve({"HOME": home, "OMEGAHIVE_DEPLOYMENT": str(policy)})["notifier_state"] \
+        == "/srv/notifier/cursor.json"
+
+
+def test_the_council_clone_defaults_and_its_link_base_is_optional(tmp_path):
+    from omegahive.deployment import resolve
+    env = {"HOME": str(tmp_path), "OMEGAHIVE_DEPLOYMENT": str(tmp_path / "none.json")}
+    d = resolve(env)
+    assert d["council_clone"] == f"{tmp_path}/workspaces/hive-council"
+    assert d["council_link_base"] is None

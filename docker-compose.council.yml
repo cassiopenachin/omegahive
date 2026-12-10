@@ -1,0 +1,24 @@
+# Council routing for the notifier (docs/omegahive_operations.md §2.4), opt-in.
+#
+# Mounts the host's deployment policy read-only so the notifier can read its `council` map
+# (run -> council channel and author seat). Enable it with, in .env:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.council.yml
+#
+# Short form, because the relabel must travel in the bind string: with rootless Podman
+# behind docker-compose, the long form's `bind.selinux: z` is not applied, the file keeps
+# its home-directory label, and the notifier is denied reading it at startup. `z` relabels
+# the file each time the container is created, so after editing the policy (an edit
+# written through a new file and `mv` gets the home label back) RECREATE the notifier
+# (`compose up -d notifier`); a plain `restart` would not relabel.
+#
+# The policy file must exist before `up`: given a missing source, compose creates a
+# DIRECTORY at that path, which breaks every host tool that reads the policy. Only a host
+# that opts in here is exposed to that; create the file (`{}` is a valid policy) first.
+
+services:
+  notifier:
+    environment:
+      OMEGAHIVE_DEPLOYMENT: /etc/omegahive/deployment.json
+    volumes:
+      - ${OMEGAHIVE_DEPLOYMENT:-${HOME}/.config/omegahive/deployment.json}:/etc/omegahive/deployment.json:ro,z

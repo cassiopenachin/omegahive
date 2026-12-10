@@ -46,7 +46,10 @@ _BROADCAST_LABELS = frozenset({"question", "blocked", "escalated", "exit"})
 
 
 class SlackError(SendError):
-    """A Slack send failure, token-scrubbed; `permanent` per the module docstring."""
+    """A Slack send failure, token-scrubbed; `permanent` per the module docstring. `code` is
+    Slack's error code when Slack gave one."""
+
+    code: str | None = None
 
 
 class SlackClient:
@@ -72,9 +75,11 @@ class SlackClient:
     def _redact(self, text: str) -> str:
         return text.replace(self._token, "***")
 
-    def post(self, text: str, *, thread_ts: str | None = None, broadcast: bool = False) -> str:
-        """Post one message; return its `ts`. Raises `SlackError` on any failure."""
-        body: dict[str, object] = {"channel": self._channel, "text": text}
+    def post(self, text: str, *, thread_ts: str | None = None, broadcast: bool = False,
+             channel: str | None = None) -> str:
+        """Post one message; return its `ts`. Raises `SlackError` on any failure. `channel`
+        overrides the client's own, for the council channels."""
+        body: dict[str, object] = {"channel": channel or self._channel, "text": text}
         if thread_ts is not None:
             body["thread_ts"] = thread_ts
             if broadcast:
@@ -113,8 +118,10 @@ class SlackClient:
             raise SlackError("slack chat.postMessage returned a body that is not an object")
         if not reply.get("ok"):
             code = str(reply.get("error") or "unknown_error")
-            raise SlackError(self._redact(f"slack chat.postMessage: {code}"),
-                             permanent=code not in _TRANSIENT_ERRORS)
+            error = SlackError(self._redact(f"slack chat.postMessage: {code}"),
+                               permanent=code not in _TRANSIENT_ERRORS)
+            error.code = code
+            raise error
         ts = reply.get("ts")
         if not isinstance(ts, str) or not ts:
             raise SlackError("slack chat.postMessage answered ok without a ts", permanent=True)

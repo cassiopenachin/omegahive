@@ -1,0 +1,22 @@
+[Unit]
+Description=OmegaHive approval executor (council answers approved in Slack)
+# It asks the operation service to record each approved answer, over its socket.
+After=hive-ops.service
+Wants=hive-ops.service
+
+[Service]
+Type=simple
+# Names only, in the file: SLACK_EXECUTOR_BOT_TOKEN (xoxb-, the executor app's bot) and
+# SLACK_EXECUTOR_APP_TOKEN (xapp-, Socket Mode). Mode 0600 beside the other secrets. No
+# database credential: task state comes from the operation service.
+EnvironmentFile=%h/.config/omegahive/secrets/executor.env
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+# `hive` resolves the checkout from the deployment policy, so the unit names no path.
+ExecStart=%h/bin/hive executor serve
+Restart=on-failure
+RestartSec=10
+# SIGTERM keeps Python's default (terminate, exit 143): a stop is not a failure.
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

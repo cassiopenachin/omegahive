@@ -109,7 +109,36 @@ def _optional_positive(field: str, value: object) -> int | None:
     return None if value is None else _positive(field, value)
 
 
+_SLACK_CHANNEL = re.compile(r"[CG][A-Z0-9]{6,}")
+_SLACK_USER = re.compile(r"[UW][A-Z0-9]{6,}")
+
+
+def _council(field: str, value: object) -> dict[str, dict[str, str]]:
+    """Run ID -> the project council's Slack channel and its author seat's Slack user, both
+    as Slack IDs: names change, and routing never guesses from a display name."""
+    if not isinstance(value, dict):
+        raise DeploymentError(field, f"must map run IDs to {{channel, author}}, got {value!r}")
+    table: dict[str, dict[str, str]] = {}
+    for run, entry in value.items():
+        where = f"{field}.{run}"
+        if not isinstance(run, str) or not _SAFE_NAME.fullmatch(run):
+            raise DeploymentError(where, "a run ID must match [A-Za-z0-9._-]+")
+        if not isinstance(entry, dict) or set(entry) != {"channel", "author"}:
+            raise DeploymentError(where, f"must be exactly {{channel, author}}, got {entry!r}")
+        if not isinstance(entry["channel"], str) or not _SLACK_CHANNEL.fullmatch(entry["channel"]):
+            raise DeploymentError(f"{where}.channel",
+                                  f"must be a Slack channel ID, got {entry['channel']!r}")
+        if not isinstance(entry["author"], str) or not _SLACK_USER.fullmatch(entry["author"]):
+            raise DeploymentError(f"{where}.author",
+                                  f"must be a Slack user ID, got {entry['author']!r}")
+        table[run] = {"channel": entry["channel"], "author": entry["author"]}
+    return table
+
+
 Check = Callable[[str, object], Any]
+
+# Fields whose value is a whole table, validated as one, not flattened into fixed keys.
+_TABLES = {"council"}
 
 _SCHEMA: dict[str, Check] = {
     "code_root": _path,
@@ -124,6 +153,9 @@ _SCHEMA: dict[str, Check] = {
     "env_file": _optional_path,
     "ops_socket": _path,
     "receipts_dir": _path,
+    "notifier_state": _path,
+    "council_clone": _path,
+    "council_link_base": _optional_text,
     "operator_actor": _actor,
     "authority.web_login": _optional_text,
     "authority.slack.team": _optional_text,
@@ -133,6 +165,7 @@ _SCHEMA: dict[str, Check] = {
     "bounds.wip_review_max": _positive,
     "bounds.operation_timeout_s": _positive,
     "bounds.observer_quiet_min": _positive,
+    "council": _council,
 }
 
 
@@ -152,6 +185,15 @@ def _defaults(env: Mapping[str, str]) -> dict[str, object]:
         "env_file": None,
         "ops_socket": f"{runtime}/omegahive/ops.sock",
         "receipts_dir": f"{home}/.local/state/omegahive/receipts",
+        # The notifier's state file on the host (its compose volume, rootless podman): the
+        # approval executor reads the council thread map from it, read-only.
+        "notifier_state": (f"{home}/.local/share/containers/storage/volumes/"
+                           "omegahive_omegahive-notifier/_data/cursor.json"),
+        # The council seats' shared clone, where their drafts live (the approval executor
+        # reads a proposed answer from it), and an optional link prefix that opens a file of
+        # it on the approver's own machine (e.g. a cursor://file/... mount path).
+        "council_clone": f"{home}/workspaces/hive-council",
+        "council_link_base": None,
         "operator_actor": "operator",
         "authority.web_login": None,
         "authority.slack.team": None,
@@ -161,6 +203,7 @@ def _defaults(env: Mapping[str, str]) -> dict[str, object]:
         "bounds.wip_review_max": 3,
         "bounds.operation_timeout_s": 900,
         "bounds.observer_quiet_min": 30,
+        "council": {},           # no run routes attention to a council channel
     }
 
 
@@ -168,7 +211,7 @@ def _flatten(data: Mapping[str, object], prefix: str = "") -> dict[str, object]:
     flat: dict[str, object] = {}
     for key, value in data.items():
         name = f"{prefix}{key}"
-        if isinstance(value, dict):
+        if isinstance(value, dict) and name not in _TABLES:
             flat.update(_flatten(value, f"{name}."))
         else:
             flat[name] = value

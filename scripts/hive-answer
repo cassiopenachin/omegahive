@@ -53,7 +53,13 @@ source "$SCRIPT_DIR/hive-common.sh"
 usage() {
   cat >&2 <<'USAGE'
 usage: hive-answer <task> <text...>              append an answer, then nudge the worker
+       hive-answer <task> --text-file <path>     append a multi-line answer from a file,
+                                                 exactly, then nudge the worker
        hive-answer <task> --sha <full-sha>       verify an already-pushed answer, then nudge
+       hive-answer <task> --renudge <full-sha>   send the answer nudge again for an answer
+                                                 already recorded in that commit: appends and
+                                                 reports nothing (HIVE_QUESTION_SEQ and
+                                                 HIVE_EXPECTED_OWNER required)
        hive-answer <task> --resume-only <reason> nudge a live worker with no answer at all —
                                                  appends nothing, asks for no task.unblocked,
                                                  and says why in the line the worker reads.
@@ -69,12 +75,23 @@ TASK="$1"; shift
 
 SHA=""
 TEXT=""
+TEXT_FILE=""
+RENUDGE=""
 RESUME_ONLY=""
 ANSWER_SHA=""
 if [ "$1" = "--sha" ]; then
   shift
   [ $# -eq 1 ] || usage
   SHA="$1"
+elif [ "$1" = "--text-file" ]; then
+  shift
+  [ $# -eq 1 ] || usage
+  TEXT_FILE="$1"
+  [ -f "$TEXT_FILE" ] && [ -r "$TEXT_FILE" ] || die "--text-file: cannot read '$TEXT_FILE'"
+elif [ "$1" = "--renudge" ]; then
+  shift
+  [ $# -eq 1 ] || usage
+  RENUDGE="$1"
 elif [ "$1" = "--resume-only" ]; then
   shift
   RESUME_ONLY="$*"
@@ -98,12 +115,49 @@ FILE="$OPS_WS/$REL"
 PROJECT=$(project_from_order "$REL")
 load_project_conf "$PROJECT"
 
+# The task's newest question, as the spine has it. The answer is reported against it.
+latest_question_seq() {
+  hive report "$RUN" --json 2>/dev/null | jq -r --arg t "$TASK" '
+    [ .[] | select(.event_type == "question.asked" and .task_id == $t) | .seq ]
+    | max // empty'
+}
+
+# A caller that validated the answer against one question names it (the operation service
+# does). If a newer question has arrived since, the answer is not credited to it: refuse
+# before anything is appended, committed or reported.
+QUESTION_SEQ=""
+if [ -z "$RESUME_ONLY" ] && [ -n "${HIVE_QUESTION_SEQ:-}" ]; then
+  [[ "$HIVE_QUESTION_SEQ" =~ ^[0-9]+$ ]] \
+    || die "HIVE_QUESTION_SEQ must be a question's sequence number, got '$HIVE_QUESTION_SEQ'"
+  LATEST_SEQ=$(latest_question_seq) || LATEST_SEQ=""
+  [ "$LATEST_SEQ" = "$HIVE_QUESTION_SEQ" ] \
+    || die "this answer was checked against question $HIVE_QUESTION_SEQ, but the task's latest question is ${LATEST_SEQ:-unknown}; nothing was written"
+  QUESTION_SEQ="$HIVE_QUESTION_SEQ"
+fi
+
 if [ -n "$RESUME_ONLY" ]; then
   # No answer, no commit, no push: the order is untouched. All the append-only,
   # reachable-sha and publication checks below exist to protect an answer that is about
   # to land, and there is no answer here.
   echo "hive-answer: --resume-only for '$TASK' — no answer appended, no order touched"
   echo "  reason: $RESUME_ONLY"
+elif [ -n "$RENUDGE" ]; then
+  # The one recovery after an unconfirmed nudge (M3 disposition C4): the answer is already
+  # in that commit, so nothing is appended, committed or reported. It is sent only for the
+  # same question, to the same worker, while the task is still blocked; checked here and
+  # again below where the board is read.
+  [[ "$RENUDGE" =~ ^[0-9a-f]{40}$ ]] || die "--renudge requires a full 40-character commit sha"
+  [ -n "$QUESTION_SEQ" ] || die "--renudge requires HIVE_QUESTION_SEQ: the question the answer answered"
+  [ -n "${HIVE_EXPECTED_OWNER:-}" ] || die "--renudge requires HIVE_EXPECTED_OWNER: the worker that was asked"
+  git -C "$OPS_WS" fetch --quiet origin || die "cannot fetch hub ($WS_HUB)"
+  hub_confirms_ancestor "$RENUDGE" "cannot fetch hub ($WS_HUB)" \
+    "commit $RENUDGE is not reachable from the hub's main; it is not a recorded answer"
+  git -C "$OPS_WS" show --name-only --format= "$RENUDGE" | grep -qxF -- "$REL" \
+    || die "commit $RENUDGE does not change the order $REL; it is not this task's answer"
+  git -C "$OPS_WS" show -s --format=%B "$RENUDGE" | grep -qxF "Question: $QUESTION_SEQ" \
+    || die "commit $RENUDGE does not record an answer to question $QUESTION_SEQ"
+  ANSWER_SHA="$RENUDGE"
+  echo "hive-answer: --renudge for '$TASK' — the answer is already in $RENUDGE; nothing appended"
 elif [ -n "$SHA" ]; then
   # --sha: verify only, never write. A full sha is required — an abbreviated one
   # is ambiguous across a growing repo and this refusal is cheap to make absolute.
@@ -178,13 +232,37 @@ else
   if ! grep -qxF '## Answers' "$FILE"; then
     printf '\n## Answers\n' >> "$FILE"
   fi
-  printf -- '- %s — %s\n' "$TODAY" "$TEXT" >> "$FILE"
+  if [ -n "$TEXT_FILE" ]; then
+    # A multi-line answer: a dated item and the answer in a fenced block, written by the
+    # same module that reads it back, so the order holds exactly the text approved.
+    [ -n "$QUESTION_SEQ" ] || QUESTION_SEQ=$(latest_question_seq) || QUESTION_SEQ=""
+    [ -n "$QUESTION_SEQ" ] \
+      || die "cannot read the task's latest question for the answer's heading; nothing was written"
+    # The entry ends in its closing fence and one blank line; the substitution drops the
+    # trailing newlines, which are put back exactly.
+    ENTRY=$(python3 -I "$SCRIPT_DIR/../src/omegahive/answer_block.py" format "$TODAY" \
+              "$QUESTION_SEQ" "$TEXT_FILE") \
+      || die "--text-file: the answer could not be formatted; nothing was written"
+    printf '%s\n\n' "$ENTRY" >> "$FILE"
+  else
+    printf -- '- %s — %s\n' "$TODAY" "$TEXT" >> "$FILE"
+  fi
 
   # Commit only the order file (pathspec), so any unrelated staged changes in the
   # operator's workspace clone are never swept into the answer commit. A line was
   # just appended, so an empty commit is impossible — a failure here is a real git
   # error (identity unset, a hook, an index lock), reported as such.
-  git -C "$OPS_WS" commit --quiet -m "answer: $TASK" -- "$REL" \
+  # The trailers name the operation and the question, so whether this answer landed can be
+  # decided later from the hub's history alone (operations.py reconciliation).
+  MESSAGE="answer: $TASK"
+  TRAILERS=""
+  [ -z "${HIVE_DECISION_REF:-}" ] || TRAILERS="Operation: $HIVE_DECISION_REF"
+  [ -z "$QUESTION_SEQ" ] || TRAILERS="${TRAILERS:+$TRAILERS
+}Question: $QUESTION_SEQ"
+  [ -z "$TRAILERS" ] || MESSAGE="$MESSAGE
+
+$TRAILERS"
+  git -C "$OPS_WS" commit --quiet -m "$MESSAGE" -- "$REL" \
     || die "git commit failed for $REL (git identity unset, a commit hook, or an index lock?)"
   if ! git -C "$OPS_WS" push --quiet 2>/dev/null; then
     git -C "$OPS_WS" pull --rebase --quiet || die "push failed and rebase failed; resolve $OPS_WS by hand"
@@ -202,10 +280,10 @@ fi
 #
 # Not fatal: the answer is already on the hub, and refusing here would leave the worker
 # un-nudged over a missing record. The warning names the one command that records it.
-if [ -z "$RESUME_ONLY" ]; then
-  QUESTION_SEQ=$( hive report "$RUN" --json 2>/dev/null | jq -r --arg t "$TASK" '
-    [ .[] | select(.event_type == "question.asked" and .task_id == $t) | .seq ]
-    | max // empty' ) || QUESTION_SEQ=""
+if [ -z "$RESUME_ONLY" ] && [ -z "$RENUDGE" ]; then
+  if [ -z "$QUESTION_SEQ" ]; then
+    QUESTION_SEQ=$(latest_question_seq) || QUESTION_SEQ=""
+  fi
   answer_payload=$(jq -cn --arg r "$REL@$ANSWER_SHA" --arg q "$QUESTION_SEQ" \
     '{ref:$r, kind:"answer"} + (if $q == "" then {} else {question_seq: ($q | tonumber)} end)')
   answer_payload=$(decided "$answer_payload")
@@ -253,6 +331,12 @@ case "$STATUS" in
 esac
 [ -n "$OWNER" ] || die "task '$TASK' is '$STATUS' but has no owner on run '$RUN' — there is no
   worker to nudge. Launch one with hive-launch, or recover per RUNBOOK."
+if [ -n "$RENUDGE" ]; then
+  [ "$STATUS" = blocked ] || die "task '$TASK' is '$STATUS', not blocked: the recovery nudge is
+  for a worker still waiting on its answer, and this one is not. Nothing was sent."
+  [ "$OWNER" = "$HIVE_EXPECTED_OWNER" ] || die "task '$TASK' is owned by '$OWNER', not by
+  '$HIVE_EXPECTED_OWNER', the worker the answer was for. Nothing was sent."
+fi
 
 # --- the line the worker receives -------------------------------------------------------
 # ONE line, always. `send-keys` types into a live TUI and a newline inside the text would
@@ -265,7 +349,12 @@ esac
 if [ -n "$RESUME_ONLY" ]; then
   NUDGE="operator nudge (no answer landed): $RESUME_ONLY — ../run/hive sync workspace, re-read your order and your own report/question files at HEAD, and continue; do NOT emit task.unblocked, and if you are still blocked awaiting a decision, say so and stop"
 else
-  NUDGE="an answer landed in commit ${ANSWER_SHA:-$(git -C "$OPS_WS" rev-parse HEAD)} — ../run/hive sync workspace, re-read your order at HEAD ('## Answers'), and emit task.unblocked ONLY if that answer resolves what you asked; if it does not, emit task.reported(kind=finding) saying so and stay blocked"
+  # The unblock names the question it consumed, so the council thread can credit the
+  # continuation to this answer and this worker (M3 disposition C2).
+  UNBLOCK="emit task.unblocked"
+  [ -z "$QUESTION_SEQ" ] || UNBLOCK="emit task.unblocked with --payload '{\"question_seq\": $QUESTION_SEQ}'"
+  NUDGE="an answer landed in commit ${ANSWER_SHA:-$(git -C "$OPS_WS" rev-parse HEAD)} — ../run/hive sync workspace, re-read your order at HEAD ('## Answers'), and $UNBLOCK ONLY if that answer resolves what you asked; if it does not, emit task.reported(kind=finding) saying so and stay blocked"
+  [ -z "$RENUDGE" ] || NUDGE="reminder, sent once: $NUDGE"
 fi
 
 # What is already durable, said correctly for the mode we are in. Every refusal below

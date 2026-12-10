@@ -84,7 +84,8 @@ def rig(tmp_path):
 
     env = {**os.environ, "HIVE_CLI_CMD": str(cli), "OPS_WS": str(ws),
            "HIVE_TMUX_SESSION": "hive", "PATH": f"{shims}:{os.environ['PATH']}"}
-    for name in ("HIVE_RUN_ID", "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF"):
+    for name in ("HIVE_RUN_ID", "HIVE_ACTOR", "HIVE_EXECUTED_BY", "HIVE_DECISION_REF",
+                 "HIVE_QUESTION_SEQ", "HIVE_EXPECTED_OWNER"):
         env.pop(name, None)
 
     def run(script: str, status: str, *args: str, **extra: str):
@@ -247,6 +248,9 @@ def answer_rig(rig, tmp_path):
     """The close/abandon rig plus hive-answer and a tmux that holds a live harness."""
     scripts = tmp_path / "scripts"
     shutil.copy2(SCRIPTS / "hive-answer", scripts / "hive-answer")
+    # As in a checkout: hive-answer runs src/ code shipped beside its scripts/, not the
+    # stack directory's.
+    (tmp_path / "src").symlink_to(REPO / "src")
     shims = tmp_path / "shims"
     (shims / "tmux").write_text(
         "#!/bin/sh\n"
@@ -287,6 +291,127 @@ def test_an_answer_is_reported_against_the_latest_question(answer_rig, tmp_path)
     payload = json.loads(emit["payload"])
     assert payload == {"ref": f"projects/p/orders/2026-01-01-t1.md@{_answer_head(tmp_path)}",
                        "kind": "answer", "question_seq": 5}
+
+
+def test_an_answer_names_the_question_it_was_validated_against(answer_rig, tmp_path):
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="5")
+    assert proc.returncode == 0, proc.stderr
+    (emit,) = emits
+    assert json.loads(emit["payload"])["question_seq"] == 5
+
+
+def test_an_answer_validated_against_an_older_question_writes_nothing(answer_rig, tmp_path):
+    """The caller checked question 3; a newer question has arrived since. The answer is not
+    credited to the newer one: nothing is appended, committed or reported."""
+    before = _answer_head(tmp_path)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="3")
+    assert proc.returncode == 1
+    assert "latest question is 5" in proc.stderr
+    assert emits == [] and _answer_head(tmp_path) == before
+
+
+def _order(tmp_path: Path) -> str:
+    return (tmp_path / "ws" / "projects" / "p" / "orders" / "2026-01-01-t1.md").read_text()
+
+
+def _log(tmp_path: Path) -> str:
+    return subprocess.run(["git", "-C", str(tmp_path / "ws"), "log", "-1", "--format=%B"],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def test_a_multiline_answer_lands_exactly_from_a_file(answer_rig, tmp_path):
+    from omegahive.answer_block import parse_entries
+    text = "Use event time.\n\n```sh\nhive x --a '<b>' && echo &lt;\n```\n  indented\n"
+    src = tmp_path / "answer.txt"
+    src.write_text(text)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src),
+                             HIVE_QUESTION_SEQ="5")
+    assert proc.returncode == 0, proc.stderr
+    assert parse_entries(_order(tmp_path)) == [text.rstrip("\n")]
+    assert "answer to question 5:" in _order(tmp_path)
+    (emit,) = emits
+    assert json.loads(emit["payload"])["question_seq"] == 5
+
+
+def test_a_multiline_answer_without_a_named_question_uses_the_latest(answer_rig, tmp_path):
+    src = tmp_path / "answer.txt"
+    src.write_text("two\nlines")
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src))
+    assert proc.returncode == 0, proc.stderr
+    assert "answer to question 5:" in _order(tmp_path)
+
+
+@pytest.mark.parametrize("content", ["", "   \n", None])
+def test_an_empty_or_missing_answer_file_writes_nothing(answer_rig, tmp_path, content):
+    src = tmp_path / "answer.txt"
+    if content is not None:
+        src.write_text(content)
+    before = _answer_head(tmp_path)
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "--text-file", str(src))
+    assert proc.returncode != 0
+    assert emits == [] and _answer_head(tmp_path) == before
+
+
+def test_the_answer_commit_names_its_operation_and_question(answer_rig, tmp_path):
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="5",
+                         **DECIDED)
+    assert proc.returncode == 0, proc.stderr
+    message = _log(tmp_path)
+    assert message.splitlines()[0] == "answer: t1"
+    assert "Operation: op-1" in message and "Question: 5" in message
+
+
+def _answered(answer_rig, tmp_path) -> str:
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "use event time",
+                         HIVE_QUESTION_SEQ="5")
+    assert proc.returncode == 0, proc.stderr
+    return _answer_head(tmp_path)
+
+
+def test_the_answer_nudge_asks_for_the_question_on_the_unblock(answer_rig, tmp_path):
+    pane = tmp_path / "pane"
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "yes", HIVE_QUESTION_SEQ="5",
+                         FAKE_PANE=str(pane))
+    assert "--payload '{\"question_seq\": 5}'" in pane.read_text()
+
+
+def test_a_renudge_resends_the_answer_nudge_and_records_nothing(answer_rig, tmp_path):
+    sha = _answered(answer_rig, tmp_path)
+    pane = tmp_path / "pane"
+    proc, emits = answer_rig("hive-answer", "blocked", "t1", "--renudge", sha,
+                             HIVE_QUESTION_SEQ="5", HIVE_EXPECTED_OWNER="w1",
+                             FAKE_PANE=str(pane))
+    assert proc.returncode in (0, 3), proc.stderr
+    assert emits == [] and _answer_head(tmp_path) == sha
+    sent = pane.read_text()
+    assert sent.startswith("reminder, sent once: an answer landed in commit " + sha)
+    assert "question_seq\": 5" in sent
+
+
+@pytest.mark.parametrize(("status", "extra", "why"), [
+    ("in_progress", {}, "not blocked"),
+    ("blocked", {"HIVE_EXPECTED_OWNER": "w-other"}, "owned by 'w1'"),
+    ("blocked", {"HIVE_QUESTION_SEQ": "3"}, "latest question is 5"),
+    ("blocked", {"HIVE_EXPECTED_OWNER": ""}, "HIVE_EXPECTED_OWNER"),
+])
+def test_a_renudge_outside_its_bounds_sends_nothing(answer_rig, tmp_path, status, extra, why):
+    sha = _answered(answer_rig, tmp_path)
+    pane = tmp_path / "pane"
+    env = {"HIVE_QUESTION_SEQ": "5", "HIVE_EXPECTED_OWNER": "w1", **extra}
+    proc, emits = answer_rig("hive-answer", status, "t1", "--renudge", sha,
+                             FAKE_PANE=str(pane), **env)
+    assert proc.returncode == 1 and why in proc.stderr, proc.stderr
+    assert not pane.exists() and emits == []
+
+
+def test_a_renudge_for_a_commit_that_is_not_the_answer_is_refused(answer_rig, tmp_path):
+    _answered(answer_rig, tmp_path)
+    first = subprocess.run(["git", "-C", str(tmp_path / "ws"), "rev-list", "--max-parents=0",
+                            "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    proc, _ = answer_rig("hive-answer", "blocked", "t1", "--renudge", first,
+                         HIVE_QUESTION_SEQ="5", HIVE_EXPECTED_OWNER="w1")
+    assert proc.returncode == 1
+    assert "question 5" in proc.stderr or "does not change" in proc.stderr
 
 
 def test_a_decided_answer_carries_both_fields(answer_rig):

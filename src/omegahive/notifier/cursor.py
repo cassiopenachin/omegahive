@@ -20,6 +20,7 @@ The Slack transport keeps its thread map here too, under `threads`: `"<run>/<tas
 `ts` of that task's parent message. It is a cache, not a record: lost, the next event about
 a task starts a new thread, and the spine is missing nothing. Saving cursors carries the map
 over unchanged, and saving the map carries the cursors over, so neither write drops the other.
+The council router's state rides the same way under `council`.
 
 **Cutover from the single-run notifier.** A legacy file (`{"cursor": …, "generation": …}`)
 carries a cursor for whichever run that instance followed. It is deliberately **not**
@@ -97,9 +98,20 @@ class CursorStore:
         }
         if heartbeat is not None:
             blob["heartbeat"] = heartbeat.to_dict()
-        threads = self._read().get("threads")
-        if isinstance(threads, dict):
-            blob["threads"] = threads
+        previous = self._read()
+        for kept in ("threads", "council"):
+            if isinstance(previous.get(kept), dict):
+                blob[kept] = previous[kept]
+        self._write(blob)
+
+    def load_council(self) -> dict:
+        """The council router's own state (cursors, task threads, results seen)."""
+        raw = self._read().get("council")
+        return raw if isinstance(raw, dict) else {}
+
+    def save_council(self, state: dict) -> None:
+        blob = self._read()
+        blob["council"] = state
         self._write(blob)
 
     def save_threads(self, threads: dict[str, str]) -> None:

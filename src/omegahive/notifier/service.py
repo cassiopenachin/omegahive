@@ -60,6 +60,11 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class CouncilRoute(Protocol):
+    def watch_unmapped(self, runs: Sequence[str]) -> None: ...
+    def poll_once(self) -> int: ...
+
+
 class SpineReader(Protocol):
     def run_ids(self) -> list[str]: ...
     def read(self, run_id: str, cursor: int | None, generation: int | None) -> PortView: ...
@@ -142,8 +147,12 @@ class NotifierService:
         ui_base_url: str | None = None,
         max_run_lines: int = 8,
         now: Callable[[], datetime] | None = None,
+        council: CouncilRoute | None = None,
     ) -> None:
         self._reader = reader
+        # Council routing (council.py): its own cursors and threads, run after the private
+        # notices each tick under its own guard, so neither can hold or re-send the other.
+        self._council = council
         self._store = cursor_store
         self._batch_threshold = max(1, batch_threshold)  # a burst is >= 1 event, never 0
         self._hb_hour = heartbeat_hour
@@ -293,6 +302,12 @@ class NotifierService:
                 self.poll_once()
             except Exception as exc:  # noqa: BLE001 — a tick error must not kill the loop
                 log.warning("tick failed, will retry next tick: %s", exc)
+            if self._council is not None:
+                try:
+                    self._council.watch_unmapped(self._runs)
+                    self._council.poll_once()
+                except Exception as exc:  # noqa: BLE001 — retried next tick from its cursor
+                    log.warning("council routing deferred, will retry next tick: %s", exc)
             # The heartbeat is the liveness signal, so a stuck poll (e.g. a wedged trigger
             # send) must not suppress it — check it under its own guard.
             try:
