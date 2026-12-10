@@ -288,7 +288,7 @@ def test_a_skipped_recovery_is_reported_as_skipped(rig):
     assert "sent and confirmed" not in outcome and "already unblocked" in outcome
 
 
-def test_an_unavailable_service_at_approval_is_said_and_holds_nothing(rig):
+def test_an_unavailable_service_at_approval_is_said_and_stays_held(rig):
     reply = request(rig)
 
     def down(*a, **kw):
@@ -296,7 +296,7 @@ def test_an_unavailable_service_at_approval_is_said_and_holds_nothing(rig):
     rig.ops.operate = down  # type: ignore[assignment]
     click(rig, reply)
     assert "click Approve again" in rig.slack.posts[-1]["text"]
-    assert list((rig.tmp / "pending").glob("*.json")) == []
+    assert len(list((rig.tmp / "pending").glob("*.json"))) == 1   # held for the re-click
     assert rig.slack.updates == []                        # the button stays
 
 
@@ -363,3 +363,26 @@ def test_a_draft_outside_the_drafts_directory_is_refused_in_the_thread(rig):
              "thread_ts": THREAD, "text": render_request("agimaze", "t1", 7, "notes.md")}
     rig.on_message(event)
     assert "drafts" in rig.slack.posts[-1]["text"] and rig.slack.posts[-1]["blocks"] is None
+
+
+def test_the_draft_link_is_encoded(rig):
+    rig._link_base = "cursor://file/x"
+    reply = request(rig, "y", draft=f"{DRAFTS}/my answer|ok.md")
+    head = reply["blocks"][0]["text"]["text"]
+    assert "my%20answer%7Cok.md|" in head
+
+
+def test_a_reclick_after_the_service_did_not_answer_replays_the_held_operation(rig):
+    reply = request(rig, "first")
+    real = rig.ops.operate
+
+    def down(*a, **kw):
+        raise RuntimeError("timed out")
+    rig.ops.operate = down  # type: ignore[assignment]
+    click(rig, reply)
+    assert len(list((rig.tmp / "pending").glob("*.json"))) == 1     # still held
+    (rig.clone / DRAFTS / "answer-1850000000.000001.md").write_text("edited meanwhile")
+    rig.ops.operate = real  # type: ignore[assignment]
+    click(rig, reply)
+    assert rig.ops.calls and rig.ops.calls[0]["params"]["text"] == "first"
+    assert list((rig.tmp / "pending").glob("*.json")) == []

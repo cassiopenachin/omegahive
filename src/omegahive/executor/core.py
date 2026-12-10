@@ -33,6 +33,7 @@ import hashlib
 import json
 import logging
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
@@ -190,7 +191,8 @@ class Executor:
 
     def _draft_link(self, draft: str) -> str:
         if self._link_base:
-            return f"<{self._link_base.rstrip('/')}/{draft}|{_esc(draft)}>"
+            href = f"{self._link_base.rstrip('/')}/{urllib.parse.quote(draft)}"
+            return f"<{href}|{_esc(draft)}>"
         return f"`{_esc(draft)}`"
 
     def _header(self, draft: str) -> dict[str, Any]:
@@ -232,6 +234,13 @@ class Executor:
             team = (payload.get("team") or {}).get("id")
             if self._team and team != self._team:
                 raise Refusal("this approval came from another Slack workspace")
+            held = self._pending / f"{operation_id(channel, reply_ts, user)}.json"
+            if held.exists():
+                # An approval whose outcome is not yet known (the service did not answer):
+                # the re-click repeats that same operation, never the checks a changed
+                # draft or task would now fail; the service replays or reconciles it.
+                self._run(json.loads(held.read_text()))
+                return
             if proposal is None:
                 raise Refusal("this reply has no stored proposal; request publication again")
             entry = self._entry(proposal["run"], channel)
@@ -307,12 +316,13 @@ class Executor:
             receipt = self._ops.operate("answer", op, params, surface="slack", login=user,
                                         context=job["context"])
         except Exception as exc:  # noqa: BLE001 — said in the thread, never silent
-            # Whether the service received it is unknown; a second click is the same
-            # operation id, so the service replays or reconciles it. Nothing stays held.
-            held.unlink(missing_ok=True)
+            # Whether the service received it is unknown. It stays held: a second click,
+            # or a restart, repeats the same operation id, which the service replays or
+            # reconciles.
             self._say(proposal["channel"], str(proposal["thread_ts"]),
-                      f"The operation service did not answer ({exc}). Nothing is known to be "
-                      "recorded; click Approve again, which repeats the same operation.")
+                      f"The operation service did not answer ({exc}). Whether the answer was "
+                      "recorded is not known; click Approve again, which repeats the same "
+                      "operation.")
             return
         outcome, recorded = self._outcome(receipt)
         if recorded and NUDGE_NOTE in (receipt.get("notes") or []):

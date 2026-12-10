@@ -1031,3 +1031,20 @@ def test_the_service_normalizes_an_answer_as_the_executor_shows_it(rig):
     from omegahive.answer_block import normalize
     assert normalize("  one line  ") == "one line"
     assert normalize("\nfirst\n  second\n\n") == "\nfirst\n  second"
+
+
+def test_a_crashed_answer_names_its_worker_from_the_approval(rig):
+    """A run that died before recording owner_before still names the worker it was
+    approved for, so the one recovery nudge can follow."""
+    _stale(rig, "op-crash2")
+    receipts = Path(rig.deployment["receipts_dir"])
+    stale = json.loads((receipts / "op-crash2.json").read_text())
+    stale["request"]["params"]["expected_owner"] = "w-t1"
+    (receipts / "op-crash2.json").write_text(json.dumps(stale))
+    _commit_answer(rig, "op-crash2")
+    params = {**ANSWER, "expected_owner": "w-t1"}
+    assert rig.ops.execute("answer", "op-crash2", "cli", params)["status"] == "done"
+    rig.seats.live.add("t1")
+    rig.calls.clear()
+    nudge = _renudge(rig, op_id="op-crash2.recovery", answer="op-crash2")
+    assert nudge["status"] == "done", nudge

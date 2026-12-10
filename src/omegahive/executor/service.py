@@ -82,9 +82,10 @@ def serve() -> None:
     mode = SocketMode(WebApi(env[APP_TOKEN], secrets=(env[BOT_TOKEN],)),
                       lambda envelope: dispatch(envelope, channels, executor.on_message,
                                                 executor.on_block_action))
-    # SIGTERM keeps its default (terminate): the read loop cannot be interrupted, and an
-    # approved operation is held on disk until its outcome is reported, so a stop at any
-    # point loses no approval.
+    # SIGTERM keeps its default (terminate): the read loop cannot be interrupted. An
+    # approved operation is held on disk until the service has returned its receipt, and
+    # resent on start; a stop after that, before the outcome is posted, loses only the
+    # post (the receipt is the record, and a re-click replays it).
     stop = threading.Event()
     log.info("executor: watching %d council channel(s)", len(channels))
     mode.run_forever(stop)

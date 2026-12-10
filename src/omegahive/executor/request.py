@@ -18,6 +18,7 @@ changed in between is refused.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ _NAME = re.compile(r"[A-Za-z0-9._-]+")
 _LABELS = ("Run", "Task", "Question", "Draft")
 # Drafts live here, per project, as the seat briefs say.
 DRAFTS_GLOB = "projects/*/council/drafts"
+_DRAFT_SHAPE = ("projects", None, "council", "drafts", None)
 
 
 class RequestError(ValueError):
@@ -88,9 +90,15 @@ def read_draft(clone: Path, relative: str) -> Draft:
     if relative.startswith("/") or "\\" in relative:
         raise RequestError("'Draft:' is a path relative to the council clone")
     root = clone.resolve()
-    path = (root / relative).resolve()
-    if not any(path.parent == d.resolve() for d in root.glob(DRAFTS_GLOB)):
+    parts = os.path.normpath(relative).split("/")
+    shaped = len(parts) == len(_DRAFT_SHAPE) and all(
+        want is None or got == want for got, want in zip(parts, _DRAFT_SHAPE, strict=True))
+    literal = root.joinpath(*parts)
+    # Resolving changes the path if any part of it, directory or file, is a symlink or
+    # `..`: such a path can lead out of the clone, so it is refused outright.
+    if not shaped or ".." in parts or literal.resolve() != literal:
         raise RequestError(f"the draft must be a file in {DRAFTS_GLOB}/ of the council clone")
+    path = literal
     if not path.is_file():
         raise RequestError(f"no draft file at {relative}")
     raw = path.read_bytes()

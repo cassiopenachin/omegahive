@@ -87,3 +87,13 @@ def test_an_empty_or_oversized_draft_is_refused(clone):
     (clone / DRAFT).write_text("x" * (MAX_CHARS + 1))
     with pytest.raises(RequestError, match=str(MAX_CHARS)):
         read_draft(clone, DRAFT)
+
+
+def test_a_symlinked_drafts_directory_is_refused(clone, tmp_path_factory):
+    """A symlink anywhere on the path, not only the file itself, leaves the clone."""
+    outside = tmp_path_factory.mktemp("secrets")
+    (outside / "notifier.env").write_text("TOKEN=x")
+    (clone / "projects/evil/council").mkdir(parents=True)
+    os.symlink(outside, clone / "projects/evil/council/drafts")
+    with pytest.raises(RequestError, match="drafts"):
+        read_draft(clone, "projects/evil/council/drafts/notifier.env")

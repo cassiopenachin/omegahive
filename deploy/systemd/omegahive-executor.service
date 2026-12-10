@@ -15,6 +15,8 @@ Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/bin/hive executor serve
 Restart=on-failure
 RestartSec=10
+# SIGTERM keeps Python's default (terminate, exit 143): a stop is not a failure.
+SuccessExitStatus=143
 
 [Install]
 WantedBy=default.target

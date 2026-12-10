@@ -187,7 +187,7 @@ A project channel is named after its directory: `#<name>` is about `projects/<na
 2. Look up the channel ID with a seat's bot token, read from `secrets.json` and sent as a header on standard input (`curl -H @-`), never on the command line. Use `conversations.list?types=public_channel,private_channel`, and check that `is_member` is true.
 3. Under each account's `channels`, copy an existing entry in which that seat has the same role, author or reviewer, to the new ID. Do this in both `openclaw.json` (repo) and `~/.config/omegahive/council-room/openclaw.json`. Write the installed copy through a new 0600 file and `mv`, and keep OpenClaw's `meta` block.
 4. Add the channel to the roles table above and in both seat briefs.
-5. Run `$R/bin/openclaw-room config validate`, then `systemctl --user restart omegahive-council.service`. Commit the repo copy.
+5. Run `$R/bin/openclaw-room config validate`. No restart is needed: the running gateway applies the installed copy as soon as it changes, restarting its Slack connection in place, so keep the previous copy until it validates and move it back if it does not. A restart during that reconnect only interrupts it. Commit the repo copy.
 
 ## Upgrade OpenClaw
 

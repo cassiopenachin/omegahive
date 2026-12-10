@@ -259,7 +259,10 @@ class Operations:
                 elif operation == "answer" and receipt["answer_landed"] is None:
                     # Where the answer is, for whoever reports the outcome: from the
                     # evidence (still under the task lock), never from hive-answer's words.
-                    kind, detail = self._answer_trace(run, task, operation_id, receipt)
+                    try:
+                        kind, detail = self._answer_trace(run, task, operation_id, receipt)
+                    except Refused as exc:   # never turns a failed answer into "refused"
+                        kind, detail = "unreadable", str(exc)
                     receipt["answer_landed"] = _LANDED_FROM_TRACE[kind]
                     if kind == "recorded":
                         receipt["answer_sha"] = detail
@@ -387,8 +390,8 @@ class Operations:
         view = self._view(run)                 # one read for the board and the events
         here = view.board.tasks.get(task) if view.board is not None else None
         events = [e for e in view.events if e.task_id == task]
-        asked = [e.seq for e in events if e.event_type == "question.asked"]
-        latest = max(asked) if asked else None
+        asked = sorted(e.seq or 0 for e in events if e.event_type == "question.asked")
+        latest = asked[-1] if asked else None     # as latest_question_seq orders them
         answered = latest is not None and any(
             e.event_type == "task.reported" and e.payload.get("kind") == "answer"
             and e.payload.get("question_seq") == latest for e in events)
@@ -541,8 +544,9 @@ class Operations:
         if answer.get("status") != "done" or NUDGE_NOTE not in (answer.get("notes") or []):
             raise Refused(f"{answer_op} did not end with an unconfirmed nudge; the recovery "
                           "is only for that case")
-        sha, owner, seq = answer.get("answer_sha"), answer.get("owner_before"), \
-            asked.get("question_seq")
+        # A run that died early never recorded owner_before; its approval names the worker.
+        sha, owner, seq = answer.get("answer_sha"), \
+            answer.get("owner_before") or asked.get("expected_owner"), asked.get("question_seq")
         if not sha or not owner:
             raise Refused(f"{answer_op}'s receipt does not name its commit and worker")
         # A changed worker is refused before anything else: a reassignment also moves the
