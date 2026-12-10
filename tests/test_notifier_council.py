@@ -463,6 +463,7 @@ def test_an_unblock_naming_the_answered_question_is_relayed_as_continuation(tmp_
     r.poll_once()
     last = slack.to("C0AGIMAZE1")[-1]
     assert "continued" in last["text"] and "question 1" in last["text"]
+    assert "not that the task is done" not in last["text"]
     assert last["thread_ts"] == "1800000000.000001" and "<@" not in last["text"]
 
 

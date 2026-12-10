@@ -110,30 +110,6 @@ def shown(reply) -> str:
 
 # --- publication -----------------------------------------------------------------------------
 
-def test_a_request_gets_a_reply_showing_the_exact_answer_with_an_approve_button(rig):
-    answer = "Line one.\n```\nif a < b & c:\n```\nLiteral &lt; stays."
-    reply = request(rig, answer)
-    assert reply["thread_ts"] == THREAD and shown(reply) == answer
-    assert reply["blocks"][-1]["elements"][0]["action_id"] == ACTION_ID
-    assert f"<@{AUTHOR}>" in reply["blocks"][0]["text"]["text"]
-    saved = json.loads(next((rig.tmp / "proposals").glob("*.json")).read_text())
-    assert saved["answer"] == answer and saved["owner"] == "w-t1"
-
-
-def test_a_long_answer_is_shown_whole_across_blocks(rig):
-    answer = "\n".join(f"line {i} " + "x" * 80 for i in range(200))
-    reply = request(rig, answer)
-    assert shown(reply) == answer
-    assert all(len(b["text"]["text"]) <= 3000 for b in reply["blocks"] if b["type"] == "section")
-    assert len(reply["blocks"]) <= 50                      # Block Kit's per-message limit
-
-
-def test_the_largest_answer_fits_one_reply(rig):
-    from omegahive.answer_block import MAX_CHARS
-    reply = request(rig, "y" * MAX_CHARS)
-    assert shown(reply) == "y" * MAX_CHARS and len(reply["blocks"]) <= 50
-
-
 @pytest.mark.parametrize(("change", "why"), [
     ({"user": "U0SOMEONE"}, "author seat"),
     ({"thread": "1800000000.999999"}, "not the council thread"),
@@ -167,7 +143,7 @@ def test_a_redelivered_request_gets_one_reply(rig):
 # --- approval --------------------------------------------------------------------------------
 
 def test_approval_records_the_proposal_text_through_the_slack_surface(rig):
-    answer = "Exact &lt; text\n  indented"
+    answer = "Exact &lt; text\n  indented"   # short: shown in full
     reply = request(rig, answer)
     click(rig, reply)
     ((call,),) = [rig.ops.calls]
@@ -286,6 +262,8 @@ def test_a_held_operation_is_sent_again_after_a_restart(rig):
 def test_the_answer_shown_is_the_answer_recorded(rig):
     reply = request(rig, "   one indented line   ")
     assert shown(reply) == "one indented line"
+    saved = json.loads(next((rig.tmp / "proposals").glob("*.json")).read_text())
+    assert saved["answer"] == "one indented line" and saved["owner"] == "w-t1"
     click(rig, reply)
     assert rig.ops.calls[0]["params"]["text"] == "one indented line"
 
@@ -359,10 +337,17 @@ def test_a_bot_message_without_a_user_is_refused_visibly(rig):
 
 # --- the draft --------------------------------------------------------------------------------
 
-def test_the_reply_links_the_draft_and_shows_its_text(rig):
-    reply = request(rig, "Use event time.\n\n```\na < b\n```")
-    assert f"{DRAFTS}/answer-1850000000.000001.md" in reply["blocks"][0]["text"]["text"]
-    assert shown(reply) == "Use event time.\n\n```\na < b\n```"
+def test_the_reply_links_the_draft_and_repeats_nothing_the_request_said(rig):
+    reply = request(rig, "Use event time.")
+    head = reply["blocks"][0]["text"]["text"]
+    assert f"{DRAFTS}/answer-1850000000.000001.md" in head
+    assert "handoff" not in head and "question" not in head.lower() and "<@" not in head
+
+
+def test_only_a_really_short_draft_is_shown_in_the_reply(rig):
+    assert shown(request(rig, "Use event time.")) == "Use event time."
+    long = "\n".join(f"line {i}" for i in range(20))
+    assert shown(request(rig, long, ts="1850000000.000002")) == ""
 
 
 def test_a_draft_edited_after_the_request_is_not_recorded(rig):

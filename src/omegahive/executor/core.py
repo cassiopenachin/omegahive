@@ -46,6 +46,8 @@ log = logging.getLogger("omegahive.executor")
 
 ACTION_ID = "approve_answer"
 _CHUNK = 2900          # under Block Kit's 3000-character text limit
+# A draft this short is shown in the reply too; anything longer is read from the link.
+SHORT_CHARS, SHORT_LINES = 280, 4
 
 
 class Slack(Protocol):
@@ -191,23 +193,22 @@ class Executor:
             return f"<{self._link_base.rstrip('/')}/{draft}|{_esc(draft)}>"
         return f"`{_esc(draft)}`"
 
-    def _header(self, run: str, task: str, seq: int, author: str,
-                draft: str) -> dict[str, Any]:
+    def _header(self, draft: str) -> dict[str, Any]:
+        # The request right above names the run, task and question; this adds only what
+        # the click does.
         return {"type": "section", "text": {"type": "mrkdwn", "text": (
-            f"*Proposed answer* from <@{author}> · run `{_esc(run)}` · task `{_esc(task)}` · "
-            f"question {seq}\nDraft: {self._draft_link(draft)} (council clone)\n"
-            "Approving commits exactly this draft, as shown below, to the order and nudges "
+            f"{self._draft_link(draft)}: Approve commits this draft to the order and nudges "
             "the worker.")}}
 
     def _answer_blocks(self, answer: str) -> list[dict[str, Any]]:
+        if len(answer) > SHORT_CHARS or answer.count("\n") >= SHORT_LINES:
+            return []
         return [{"type": "section", "text": {"type": "plain_text", "text": chunk,
                                              "emoji": False}} for chunk in _chunks(answer)]
 
     def _blocks(self, request: Request, answer: str, author: str,
                 key: str) -> list[dict[str, Any]]:
-        return [self._header(request.run, request.task, request.question_seq, author,
-                             request.draft),
-                *self._answer_blocks(answer),
+        return [self._header(request.draft), *self._answer_blocks(answer),
                 {"type": "actions", "elements": [{
                     "type": "button", "action_id": ACTION_ID, "style": "primary",
                     "text": {"type": "plain_text", "text": "Approve"}, "value": key}]}]
@@ -376,9 +377,7 @@ class Executor:
         """Replace the reply's button with its outcome; the answer text stays as shown."""
         request = Request(proposal["run"], proposal["task"], proposal["question_seq"],
                           proposal["draft"])
-        blocks = [self._header(request.run, request.task, request.question_seq,
-                               proposal["author"], proposal["draft"]),
-                  *self._answer_blocks(proposal["answer"]),
+        blocks = [self._header(proposal["draft"]), *self._answer_blocks(proposal["answer"]),
                   {"type": "context", "elements": [{"type": "mrkdwn", "text": status[:2900]}]}]
         try:
             self._slack.update(proposal["channel"], proposal["reply_ts"],

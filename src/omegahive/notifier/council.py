@@ -296,8 +296,7 @@ class CouncilRouter:
         if asked is None or not answer or asked.actor.id != e.actor.id:
             return
         text = (f"▶ {_mrkdwn_escape(e.actor.id)} took up the answer to question {seq} and "
-                f"continued (event {e.seq}). This shows the handoff worked, not that the "
-                "task is done.")
+                f"continued (event {e.seq}).")
         try:
             self._client.post(text, thread_ts=thread["ts"], channel=thread["channel"])
         except SlackError as exc:
