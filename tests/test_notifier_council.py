@@ -541,3 +541,12 @@ def test_one_runs_transient_failure_does_not_hold_up_another(tmp_path):
     assert slack.to("C0OMEGA001")                               # omegahive still delivered
     r.poll_once()
     assert slack.to("C0AGIMAZE1")                               # and agimaze retried
+
+
+def test_a_result_notice_carries_no_caveat(tmp_path):
+    spine, slack = Spine(), FakeSlack()
+    r, _ = router(spine, slack, tmp_path)
+    spine.add(result(1))
+    r.poll_once()
+    text = slack.to("C0AGIMAZE1")[-1]["text"]
+    assert "ready for council review" in text and "acceptance" not in text

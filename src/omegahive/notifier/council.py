@@ -261,8 +261,7 @@ class CouncilRouter:
                 if isinstance(r, dict) and r.get("ref")]
         if not refs:
             return (f"📄 *Result submitted* by {who} with no report reference (event "
-                    f"{e.seq}), ready for council review. This is a submission, not an "
-                    "acceptance.", True)
+                    f"{e.seq}), ready for council review.", True)
         key = f"{run_id}/{e.task_id}"
         seen = self._results.get(key, [])
         new = [r for r in refs if not any(_same_commit(r, s) for s in seen)]
@@ -271,8 +270,7 @@ class CouncilRouter:
         self._pending_results = (key, [*seen, *new])
         listed = ", ".join(f"`{esc(r)}`" for r in new)
         revised = " (revised)" if seen else ""
-        return (f"📄 *Result submitted{revised}*, ready for council review: {listed}. "
-                "This is a submission, not an acceptance.", True)
+        return (f"📄 *Result submitted{revised}*, ready for council review: {listed}.", True)
 
     def _relay_unblock(self, run_id: str, e: Event, history: list[Event]) -> None:
         """Continuation evidence, posted only when it is tied to an answered question: the
