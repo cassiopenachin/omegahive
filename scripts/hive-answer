@@ -240,7 +240,7 @@ else
       || die "cannot read the task's latest question for the answer's heading; nothing was written"
     # The entry ends in its closing fence and one blank line; the substitution drops the
     # trailing newlines, which are put back exactly.
-    ENTRY=$(python3 -I "$OMEGA_DIR/src/omegahive/answer_block.py" format "$TODAY" \
+    ENTRY=$(python3 -I "$SCRIPT_DIR/../src/omegahive/answer_block.py" format "$TODAY" \
               "$QUESTION_SEQ" "$TEXT_FILE") \
       || die "--text-file: the answer could not be formatted; nothing was written"
     printf '%s\n\n' "$ENTRY" >> "$FILE"

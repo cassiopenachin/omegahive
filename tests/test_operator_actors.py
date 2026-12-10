@@ -248,6 +248,9 @@ def answer_rig(rig, tmp_path):
     """The close/abandon rig plus hive-answer and a tmux that holds a live harness."""
     scripts = tmp_path / "scripts"
     shutil.copy2(SCRIPTS / "hive-answer", scripts / "hive-answer")
+    # As in a checkout: hive-answer runs src/ code shipped beside its scripts/, not the
+    # stack directory's.
+    (tmp_path / "src").symlink_to(REPO / "src")
     shims = tmp_path / "shims"
     (shims / "tmux").write_text(
         "#!/bin/sh\n"
