@@ -40,7 +40,7 @@ from typing import Any, Protocol
 from ..notifier.format import _mrkdwn_escape as _esc
 from ..operations import NUDGE_NOTE
 from .proposals import ProposalStore
-from .request import TITLE, Request, RequestError, parse_request
+from .request import TITLE, Request, RequestError, parse_request, read_draft
 
 log = logging.getLogger("omegahive.executor")
 
@@ -95,6 +95,8 @@ class Executor:
         team: str | None,
         threads: Callable[[], Mapping[str, Mapping[str, str]]],
         pending: Path,
+        clone: Path,
+        link_base: str | None = None,
     ) -> None:
         self._slack = slack
         self._ops = ops
@@ -104,6 +106,8 @@ class Executor:
         self._team = team
         self._threads = threads
         self._pending = pending
+        self._clone = clone
+        self._link_base = link_base
 
     # --- publication -----------------------------------------------------------------------
 
@@ -136,6 +140,7 @@ class Executor:
                 raise Refusal(f"the operation service did not answer ({exc}); post the "
                               "request again") from None
             self._check_open(request, context)
+            draft = read_draft(self._clone, request.draft)
         except (RequestError, Refusal) as exc:
             if thread_ts:
                 self._say(channel, str(thread_ts), f"Publication request refused: {exc}")
@@ -144,13 +149,15 @@ class Executor:
         key = self._store.save(channel, ts, {
             "run": request.run, "task": request.task, "question_seq": request.question_seq,
             "owner": context["owner"], "author": entry["author"], "channel": channel,
-            "thread_ts": thread_ts, "request_ts": ts, "answer": request.answer,
+            "thread_ts": thread_ts, "request_ts": ts, "answer": draft.answer,
+            "draft": request.draft, "draft_digest": draft.digest,
             "created_at": time.time(),
         })
         if key is None:
             return          # this request was already handled (a redelivered event)
         reply_ts = self._slack.post(channel, self._fallback(request), thread_ts=str(thread_ts),
-                                    blocks=self._blocks(request, entry["author"], key))
+                                    blocks=self._blocks(request, draft.answer,
+                                                        entry["author"], key))
         self._store.bind_reply(key, channel, reply_ts)
 
     def _entry(self, run: str, channel: str) -> Mapping[str, str]:
@@ -179,19 +186,28 @@ class Executor:
         return (f"Proposed answer for {request.run}/{request.task}, question "
                 f"{request.question_seq}; approve with the button.")
 
-    def _header(self, run: str, task: str, seq: int, author: str) -> dict[str, Any]:
+    def _draft_link(self, draft: str) -> str:
+        if self._link_base:
+            return f"<{self._link_base.rstrip('/')}/{draft}|{_esc(draft)}>"
+        return f"`{_esc(draft)}`"
+
+    def _header(self, run: str, task: str, seq: int, author: str,
+                draft: str) -> dict[str, Any]:
         return {"type": "section", "text": {"type": "mrkdwn", "text": (
             f"*Proposed answer* from <@{author}> · run `{_esc(run)}` · task `{_esc(task)}` · "
-            f"question {seq}\nApproving records exactly the text below in the order and "
-            "nudges the worker.")}}
+            f"question {seq}\nDraft: {self._draft_link(draft)} (council clone)\n"
+            "Approving commits exactly this draft, as shown below, to the order and nudges "
+            "the worker.")}}
 
     def _answer_blocks(self, answer: str) -> list[dict[str, Any]]:
         return [{"type": "section", "text": {"type": "plain_text", "text": chunk,
                                              "emoji": False}} for chunk in _chunks(answer)]
 
-    def _blocks(self, request: Request, author: str, key: str) -> list[dict[str, Any]]:
-        return [self._header(request.run, request.task, request.question_seq, author),
-                *self._answer_blocks(request.answer),
+    def _blocks(self, request: Request, answer: str, author: str,
+                key: str) -> list[dict[str, Any]]:
+        return [self._header(request.run, request.task, request.question_seq, author,
+                             request.draft),
+                *self._answer_blocks(answer),
                 {"type": "actions", "elements": [{
                     "type": "button", "action_id": ACTION_ID, "style": "primary",
                     "text": {"type": "plain_text", "text": "Approve"}, "value": key}]}]
@@ -237,6 +253,14 @@ class Executor:
             if context.get("latest_question_seq") != proposal["question_seq"]:
                 self._close(proposal, "a newer question was asked; nothing recorded")
                 raise Refusal("a newer question has been asked since this proposal")
+            try:
+                now = read_draft(self._clone, proposal["draft"]).digest
+            except RequestError as exc:
+                now = f"unreadable ({exc})"
+            if now != proposal["draft_digest"]:
+                self._close(proposal, "the draft changed after this request; nothing recorded")
+                raise Refusal("the draft changed after this request; ask the seat to request "
+                              "publication again")
         except Refusal as exc:
             where = proposal.get("thread_ts") if proposal else None
             if where:
@@ -351,10 +375,10 @@ class Executor:
     def _close(self, proposal: Mapping[str, Any], status: str) -> None:
         """Replace the reply's button with its outcome; the answer text stays as shown."""
         request = Request(proposal["run"], proposal["task"], proposal["question_seq"],
-                          proposal["answer"])
+                          proposal["draft"])
         blocks = [self._header(request.run, request.task, request.question_seq,
-                               proposal["author"]),
-                  *self._answer_blocks(request.answer),
+                               proposal["author"], proposal["draft"]),
+                  *self._answer_blocks(proposal["answer"]),
                   {"type": "context", "elements": [{"type": "mrkdwn", "text": status[:2900]}]}]
         try:
             self._slack.update(proposal["channel"], proposal["reply_ts"],

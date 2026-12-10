@@ -67,8 +67,11 @@ def rig(tmp_path):
     slack, ops = FakeSlack(), FakeOps()
     store = ProposalStore(tmp_path / "proposals")
     threads = {"agimaze/t1": {"channel": CHANNEL, "ts": THREAD}}
+    clone = tmp_path / "clone"
+    (clone / DRAFTS).mkdir(parents=True)
     ex = Executor(slack, ops, store, COUNCIL, approver=APPROVER, team=TEAM,
-                  threads=lambda: threads, pending=tmp_path / "pending")
+                  threads=lambda: threads, pending=tmp_path / "pending", clone=clone)
+    ex.clone = clone  # type: ignore[attr-defined]
     ex.slack, ex.ops, ex.store, ex.tmp = slack, ops, store, tmp_path  # type: ignore[attr-defined]
     return ex
 
@@ -77,10 +80,15 @@ def escape(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+DRAFTS = "projects/agi-maze-poc/council/drafts"
+
+
 def request(rig, answer="Use event time.", *, ts="1850000000.000001", user=AUTHOR,
-            seq=7, thread=THREAD, **extra):
+            seq=7, thread=THREAD, draft=None, **extra):
+    draft = draft or f"{DRAFTS}/answer-{ts}.md"
+    (rig.clone / draft).write_text(answer)
     event = {"type": "message", "channel": CHANNEL, "user": user, "ts": ts,
-             "thread_ts": thread, "text": escape(render_request("agimaze", "t1", seq, answer)),
+             "thread_ts": thread, "text": escape(render_request("agimaze", "t1", seq, draft)),
              **extra}
     rig.on_message(event)
     return rig.slack.posts[-1] if rig.slack.posts else None
@@ -341,8 +349,32 @@ def test_a_bot_message_from_the_author_is_a_request(rig):
 
 
 def test_a_bot_message_without_a_user_is_refused_visibly(rig):
+    (rig.clone / DRAFTS / "x.md").write_text("x")
     event = {"type": "message", "subtype": "bot_message", "bot_id": "B0FABLE01",
              "channel": CHANNEL, "ts": "1850000000.000009", "thread_ts": THREAD,
-             "text": escape(render_request("agimaze", "t1", 7, "x"))}
+             "text": escape(render_request("agimaze", "t1", 7, f"{DRAFTS}/x.md"))}
     rig.on_message(event)
     assert "cannot tell which Slack user" in rig.slack.posts[-1]["text"]
+
+
+# --- the draft --------------------------------------------------------------------------------
+
+def test_the_reply_links_the_draft_and_shows_its_text(rig):
+    reply = request(rig, "Use event time.\n\n```\na < b\n```")
+    assert f"{DRAFTS}/answer-1850000000.000001.md" in reply["blocks"][0]["text"]["text"]
+    assert shown(reply) == "Use event time.\n\n```\na < b\n```"
+
+
+def test_a_draft_edited_after_the_request_is_not_recorded(rig):
+    reply = request(rig, "first version")
+    (rig.clone / DRAFTS / "answer-1850000000.000001.md").write_text("edited later")
+    click(rig, reply)
+    assert rig.ops.calls == [] and "draft changed" in rig.slack.posts[-1]["text"]
+
+
+def test_a_draft_outside_the_drafts_directory_is_refused_in_the_thread(rig):
+    (rig.clone / "notes.md").write_text("x")
+    event = {"type": "message", "channel": CHANNEL, "user": AUTHOR, "ts": "1850000000.000003",
+             "thread_ts": THREAD, "text": render_request("agimaze", "t1", 7, "notes.md")}
+    rig.on_message(event)
+    assert "drafts" in rig.slack.posts[-1]["text"] and rig.slack.posts[-1]["blocks"] is None

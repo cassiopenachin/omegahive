@@ -287,3 +287,11 @@ def test_the_notifier_state_defaults_to_the_notifier_volume_and_may_be_set(tmp_p
     policy.write_text(json.dumps({"notifier_state": "/srv/notifier/cursor.json"}))
     assert resolve({"HOME": home, "OMEGAHIVE_DEPLOYMENT": str(policy)})["notifier_state"] \
         == "/srv/notifier/cursor.json"
+
+
+def test_the_council_clone_defaults_and_its_link_base_is_optional(tmp_path):
+    from omegahive.deployment import resolve
+    env = {"HOME": str(tmp_path), "OMEGAHIVE_DEPLOYMENT": str(tmp_path / "none.json")}
+    d = resolve(env)
+    assert d["council_clone"] == f"{tmp_path}/workspaces/hive-council"
+    assert d["council_link_base"] is None

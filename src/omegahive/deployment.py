@@ -154,6 +154,8 @@ _SCHEMA: dict[str, Check] = {
     "ops_socket": _path,
     "receipts_dir": _path,
     "notifier_state": _path,
+    "council_clone": _path,
+    "council_link_base": _optional_text,
     "operator_actor": _actor,
     "authority.web_login": _optional_text,
     "authority.slack.team": _optional_text,
@@ -187,6 +189,11 @@ def _defaults(env: Mapping[str, str]) -> dict[str, object]:
         # approval executor reads the council thread map from it, read-only.
         "notifier_state": (f"{home}/.local/share/containers/storage/volumes/"
                            "omegahive_omegahive-notifier/_data/cursor.json"),
+        # The council seats' shared clone, where their drafts live (the approval executor
+        # reads a proposed answer from it), and an optional link prefix that opens a file of
+        # it on the approver's own machine (e.g. a cursor://file/... mount path).
+        "council_clone": f"{home}/workspaces/hive-council",
+        "council_link_base": None,
         "operator_actor": "operator",
         "authority.web_login": None,
         "authority.slack.team": None,

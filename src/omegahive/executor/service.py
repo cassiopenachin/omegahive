@@ -65,6 +65,8 @@ def build(env: Mapping[str, str], *, slack: Any = None, ops: Any = None) -> tupl
         team=team,
         threads=lambda: council_threads(state),
         pending=receipts / "executor-pending",
+        clone=Path(str(policy["council_clone"])),
+        link_base=policy.get("council_link_base"),
     )
     return executor, council
 

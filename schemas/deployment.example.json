@@ -11,6 +11,8 @@
   "ops_socket": "/run/user/1000/omegahive/ops.sock",
   "receipts_dir": "/home/operator/.local/state/omegahive/receipts",
   "notifier_state": "/home/operator/.local/share/containers/storage/volumes/omegahive_omegahive-notifier/_data/cursor.json",
+  "council_clone": "/home/operator/workspaces/hive-council",
+  "council_link_base": "cursor://file/Users/operator/src/hive-council",
   "operator_actor": "operator",
   "authority": {
     "web_login": "operator@example.com",

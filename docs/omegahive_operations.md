@@ -123,20 +123,19 @@ The approval executor turns an author seat's answer into a recorded answer with 
 **The flow.**
 
 1. The notifier opens the task's council thread and mentions the author seat (§2.4).
-2. The seat drafts its answer and, when the answer is final, posts a **publication request** as a separate message in that thread, in this fixed form, with the answer exactly as it should land in one fenced block (the fence one backtick longer than any run inside the answer, at least three; nothing after the closing fence):
+2. The seat writes its answer as a draft file in the council clone, under `projects/<project>/council/drafts/`, where the approver can open it (the laptop mount of the clone). It does not commit it. When the answer is final, it posts a **publication request** as a separate message in the thread:
 
-   ````text
+   ```text
    Publication request (not an approval)
    Run: agimaze
    Task: nil-chainer-probe
    Question: 22586
+   Draft: projects/agi-maze-poc/council/drafts/2026-12-09-answer-q22586.md
    ```
-   <the answer, exactly>
-   ```
-   ````
 
-3. The answer is recorded as the operation service normalizes it (a one-line answer without its surrounding whitespace, a multi-line answer without its trailing newlines), and the reply shows exactly that. The executor accepts the request only from the run's mapped author seat, in that task's council thread, while the task is blocked on that question with no answer recorded. It writes the proposal (the exact text, the question and the worker it is for) to `<receipts_dir>/proposals/` and then replies under its own identity: the complete answer as plain text and an **Approve** button. Seats cannot edit that reply. A changed answer is a new request and a new reply; the older reply's button stops approving anything.
-4. The approver clicks Approve. The click counts only from `authority.slack.user` in `authority.slack.team`, on a reply with a stored proposal that is the newest for its question, while the task's worker and latest question are the ones the proposal was made for. The executor then asks the operation service for an `answer` on the `slack` surface. That is the same operation, lock, receipt and `hive-answer` path as the CLI and web, under an ID derived from the reply and the approver, so a second click is the same operation.
+   The answer itself never travels in Slack, so no formatting, escaping or copy-paste can change it. Other lines in the post are ignored.
+3. The executor accepts the request only from the run's mapped author seat, in that task's council thread, while the task is blocked on that question with no answer recorded, and only for a regular file directly in a project's council drafts directory. It reads the draft (a one-line answer is recorded without its surrounding whitespace, a multi-line answer without its trailing newlines), writes it to a proposal file under `<receipts_dir>/proposals/` with the worker it is for, and replies under its own identity: a link to the draft (`council_link_base` in the policy makes it open on the approver's machine), its text, and an **Approve** button. A changed answer is a new request and a new reply; the older reply's button stops approving anything.
+4. The approver clicks Approve. Nothing is committed before this click; the click both commits the answer and nudges the worker. It counts only from `authority.slack.user` in `authority.slack.team`, on a reply with a stored proposal that is the newest for its question, while the task's worker and latest question are the ones the proposal was made for and the draft file is unchanged since the request (an edited draft is refused: request publication again). The executor then asks the operation service for an `answer` on the `slack` surface. That is the same operation, lock, receipt and `hive-answer` path as the CLI and web, under an ID derived from the reply and the approver, so a second click is the same operation.
 5. The outcome is posted in the thread, and the reply's button is replaced by it (the answer text stays as shown):
    - **Refused**, with the reason; nothing recorded.
    - **Answer recorded, nudge confirmed.**
@@ -158,7 +157,7 @@ The approval executor turns an author seat's answer into a recorded answer with 
 
 - **The Slack app:** create it from `deploy/executor/slack-app-manifest.json`. Socket Mode on, with an app-level token (`connections:write`). Bot scopes `chat:write`, `channels:history` and `groups:history`. Event subscriptions `message.channels` and `message.groups`. Interactivity on (Socket Mode needs no request URL). Install it to the workspace and invite its bot to each mapped council channel.
 - **Tokens:** `~/.config/omegahive/secrets/executor.env`, mode 0600, holding `SLACK_EXECUTOR_BOT_TOKEN` (xoxb-) and `SLACK_EXECUTOR_APP_TOKEN` (xapp-). Never in the policy, argv, Slack or a report.
-- **Policy:** `authority.slack.user` (the approver's Slack user ID), optionally `authority.slack.team`, the `council` map (§2.4), and `notifier_state`, the notifier's state file on the host. The default is the rootless-podman volume path `~/.local/share/containers/storage/volumes/omegahive_omegahive-notifier/_data/cursor.json`.
+- **Policy:** `authority.slack.user` (the approver's Slack user ID), optionally `authority.slack.team`, the `council` map (§2.4), `council_clone` (default `~/workspaces/hive-council`), optionally `council_link_base`, and `notifier_state`, the notifier's state file on the host. The default is the rootless-podman volume path `~/.local/share/containers/storage/volumes/omegahive_omegahive-notifier/_data/cursor.json`.
 - **Unit:** copy `deploy/systemd/omegahive-executor.service` to `~/.config/systemd/user/`, then `systemctl --user daemon-reload && systemctl --user enable --now omegahive-executor`. Missing configuration stops it at start with the names of what is missing.
 
 **Rollback:** `systemctl --user disable --now omegahive-executor`. Nothing else depends on it; answers go back to `hive-answer` and the web. Proposal files and receipts may stay; they are evidence, not state. Removing the app from a channel stops it there.
