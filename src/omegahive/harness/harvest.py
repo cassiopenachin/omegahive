@@ -788,7 +788,7 @@ def finished_payload(
 # uses.
 
 
-def _sbx_runner(sbx_cmd: str) -> Callable[[list[str]], tuple[int, str]]:
+def _sbx_runner(sbx_cmd: str, timeout: float = 300) -> Callable[[list[str]], tuple[int, str]]:
     import shlex
     import subprocess
 
@@ -797,7 +797,7 @@ def _sbx_runner(sbx_cmd: str) -> Callable[[list[str]], tuple[int, str]]:
     def run(argv: list[str]) -> tuple[int, str]:
         try:
             p = subprocess.run(  # noqa: S603
-                base + argv, capture_output=True, text=True, timeout=300
+                base + argv, capture_output=True, text=True, timeout=timeout
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return 1, str(exc)
@@ -806,29 +806,6 @@ def _sbx_runner(sbx_cmd: str) -> Callable[[list[str]], tuple[int, str]]:
         return p.returncode, p.stdout if p.returncode == 0 else (p.stdout + p.stderr)
 
     return run
-
-
-def _launched_on_host(catalog_path: Path | None, work_identity: dict[str, Any] | None) -> bool:
-    """True only when the work route is one the catalog still names, with a runner other
-    than sbx, so the launch made no VM and there is nothing for sbx to answer.
-
-    Asking sbx about a host route can only cost time: an unhealthy sbx daemon held a codex
-    task's close for ten minutes (2026-12-15) on two probes that could only have answered
-    "no sandbox named". Anything this cannot establish (no recorded route, a catalog that
-    no longer names it or cannot be read) answers False and the harvest still probes,
-    because a VM that is not read before `sbx prune` loses its evidence for good.
-    """
-    from omegahive.harness.records import RefusalError, load_catalog
-
-    route_name = (work_identity or {}).get("route")
-    if not route_name or not catalog_path or not catalog_path.is_file():
-        return False
-    try:
-        catalog = load_catalog(catalog_path.read_bytes())
-    except RefusalError:
-        return False
-    named = [r for r in catalog.routes if r.name == route_name]
-    return len(named) == 1 and named[0].runner.executable != "sbx"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -856,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--catalog", type=Path, default=None)
     ap.add_argument("--sandbox", default=None)
     ap.add_argument("--sbx-cmd", default=os.environ.get("HIVE_SBX_CMD", "sbx"))
+    ap.add_argument("--sbx-list-timeout", type=float, default=30)
     ap.add_argument("--home", type=Path, default=Path(os.path.expanduser("~")))
     ap.add_argument("--codex-home", type=Path,
                     default=Path(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))))
@@ -883,12 +861,27 @@ def main(argv: list[str] | None = None) -> int:
         task_root=args.task_root, home=args.home, codex_home=args.codex_home
     )
     sandbox_sources: list[Source] = []
-    if args.sandbox and not _launched_on_host(args.catalog, work_identity):
-        staging = Path(tempfile.mkdtemp(prefix="hive-usage-"))
-        sandbox_sources, pull_notes = pull_sandbox_sources(
-            sandbox=args.sandbox, staging=staging, runner=_sbx_runner(args.sbx_cmd)
-        )
-        notes.extend(pull_notes)
+    if args.sandbox:
+        # One short listing decides whether to enter sbx at all. A VM that exists is read
+        # whatever route the task ran on (a reassigned task may keep its first attempt's
+        # VM); one that does not, which is every host route, is skipped in silence; and an
+        # sbx that does not answer costs this one wait instead of two five-minute probes
+        # (2026-12-15: an unhealthy daemon held a codex task's close for ten minutes).
+        status, listing = _sbx_runner(args.sbx_cmd, timeout=args.sbx_list_timeout)(
+            ["ls", "-q"])
+        if status != 0:
+            detail = listing.strip().splitlines()[0] if listing.strip() else f"exit {status}"
+            notes.append(
+                f"sbx did not list its sandboxes ({detail}), so sandbox {args.sandbox!r} "
+                f"was not read; once sbx answers, rerun `hive-usage {args.task}` before "
+                "any `sbx prune`"
+            )
+        elif args.sandbox in listing.split():
+            staging = Path(tempfile.mkdtemp(prefix="hive-usage-"))
+            sandbox_sources, pull_notes = pull_sandbox_sources(
+                sandbox=args.sandbox, staging=staging, runner=_sbx_runner(args.sbx_cmd)
+            )
+            notes.extend(pull_notes)
 
     result = harvest(HarvestRequest(
         task=args.task, task_root=args.task_root,

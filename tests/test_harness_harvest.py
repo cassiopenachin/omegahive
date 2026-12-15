@@ -822,54 +822,48 @@ def test_the_evidence_does_not_live_where_cleanup_deletes(tmp_path):
     assert not (root / "run" / "usage").exists()
 
 
-# --- whether a harvest asks sbx at all (see `_launched_on_host`) ------------------------
+# --- whether a harvest enters sbx at all -------------------------------------------------
+#
+# One `sbx ls -q`, on a short timeout, decides it: a VM that exists is read whatever route
+# the task ran on (a reassigned task may still have its first attempt's VM), one that does
+# not is skipped in silence, and an sbx that does not answer costs one short wait and a
+# note, instead of two five-minute probes (2026-12-15: a codex task's close held ten
+# minutes by an unhealthy daemon).
 
-def _main_with_recording_sbx(tmp_path: Path, *, catalog_routes, identity):
-    from harness_fixtures import catalog_bytes
+def _main_with_sbx(tmp_path: Path, script: str, *extra: str):
     from omegahive.harness.harvest import main
 
     log = tmp_path / "sbx-calls"
     sbx = tmp_path / "sbx"
-    sbx.write_text(f'#!/bin/sh\necho "$@" >> {log}\n'
-                   'echo "ERROR: no sandbox named \'hive-t\'"\nexit 1\n')
+    sbx.write_text(f'#!/bin/sh\necho "$@" >> {log}\n{script}\n')
     sbx.chmod(0o755)
-    cat = tmp_path / "routes.json"
-    cat.write_bytes(catalog_bytes(*catalog_routes))
     argv = ["--task", "t", "--task-root", str(task_root(tmp_path)), "--worker", "sess-t",
-            "--evidence-root", str(tmp_path / "evidence"), "--catalog", str(cat),
+            "--evidence-root", str(tmp_path / "evidence"),
             "--sandbox", "hive-t", "--sbx-cmd", str(sbx),
-            "--home", str(tmp_path / "home"), "--codex-home", str(tmp_path / "codex")]
-    if identity is not None:
-        argv += ["--identity", json.dumps(identity)]
+            "--home", str(tmp_path / "home"), "--codex-home", str(tmp_path / "codex"),
+            *extra]
     assert main(argv) == 0
     return log.read_text().splitlines() if log.exists() else []
 
 
-def _routes():
-    from harness_fixtures import route, runner
-    return [route(name="host-route", runner=runner(executable="codex")),
-            route(name="vm-route", runner=runner(executable="sbx"))]
+def test_a_sandbox_sbx_does_not_list_is_never_entered(tmp_path, capsys):
+    calls = _main_with_sbx(tmp_path, '[ "$1" = ls ] && { echo hive-other; exit 0; }; exit 1')
+    assert calls == ["ls -q"]
+    assert not [n for n in json.loads(capsys.readouterr().out)["notes"] if "hive-t" in n]
 
 
-def test_a_host_route_task_never_asks_sbx(tmp_path):
-    calls = _main_with_recording_sbx(
-        tmp_path, catalog_routes=_routes(), identity={"route": "host-route"})
-    assert calls == []
+def test_a_listed_sandbox_is_read(tmp_path):
+    calls = _main_with_sbx(tmp_path, '[ "$1" = ls ] && { echo hive-t; exit 0; }; exit 0')
+    assert calls[0] == "ls -q"
+    assert any(c.startswith("exec hive-t") for c in calls[1:])
 
 
-def test_a_sandboxed_route_task_still_reads_its_vm(tmp_path):
-    calls = _main_with_recording_sbx(
-        tmp_path, catalog_routes=_routes(), identity={"route": "vm-route"})
-    assert calls and all("hive-t" in c for c in calls)
-
-
-def test_a_task_with_no_recorded_route_still_probes(tmp_path):
-    """Tasks launched before the route was recorded: whether they had a VM is unknown."""
-    calls = _main_with_recording_sbx(tmp_path, catalog_routes=_routes(), identity=None)
-    assert calls
-
-
-def test_a_route_the_catalog_no_longer_has_still_probes(tmp_path):
-    calls = _main_with_recording_sbx(
-        tmp_path, catalog_routes=_routes(), identity={"route": "retired-route"})
-    assert calls
+def test_an_sbx_that_does_not_answer_is_asked_once_and_named(tmp_path, capsys):
+    import time
+    started = time.monotonic()
+    calls = _main_with_sbx(tmp_path, "sleep 10", "--sbx-list-timeout", "1")
+    assert time.monotonic() - started < 8
+    assert calls == ["ls -q"]
+    notes = json.loads(capsys.readouterr().out)["notes"]
+    named = [n for n in notes if "hive-t" in n]
+    assert named and "hive-usage" in named[0], notes
