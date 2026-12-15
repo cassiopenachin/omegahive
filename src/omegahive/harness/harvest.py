@@ -202,6 +202,10 @@ def locate_host_sources(
     return sources
 
 
+# The status a sbx runner returns when a call timed out, as timeout(1) reports it.
+TIMED_OUT = 124
+
+
 def pull_sandbox_sources(
     *, sandbox: str, staging: Path, runner: Callable[[list[str]], tuple[int, str]]
 ) -> tuple[list[Source], list[str]]:
@@ -234,11 +238,20 @@ def pull_sandbox_sources(
     # `sbx exec` itself, which is the failure actually worth naming.
     status, out = runner(["exec", sandbox, "--", "sh", "-lc",
                           "ls -1 /home/agent/.claude/projects/*/*.jsonl 2>/dev/null || true"])
+    if status == TIMED_OUT:
+        # `sbx ls` can answer from local state while the daemon cannot enter a VM, so a
+        # listed sandbox may still hang here. A second exec would only double the wait.
+        notes.append(
+            f"sandbox {sandbox!r} did not answer ({out.strip()}), so it was not read; once "
+            "sbx answers, rerun `hive-usage` for this task before any `sbx prune`"
+        )
+        return sources, notes
     if status != 0:
-        # A host route never had a sandbox, and saying so on every harvest of one would
-        # be a note nobody reads. Anything ELSE is real — a VM that exists and cannot be
-        # entered is exactly the case worth naming. Not a return: the opencode export is
-        # a separate call and may still answer.
+        # The caller enters only a sandbox sbx just listed, so "no sandbox named" here means
+        # it was removed in between: nothing left to read, and nothing worth a note.
+        # Anything ELSE is real — a VM that exists and cannot be entered is exactly the case
+        # worth naming. Not a return: the opencode export is a separate call and may still
+        # answer.
         if "no sandbox named" not in out:
             notes.append(
                 f"sandbox {sandbox!r} could not be read ({out.strip().splitlines()[0]})"
@@ -291,9 +304,7 @@ def pull_sandbox_sources(
     elif status == 3:
         pass
     elif status != 0 and "no sandbox named" not in out:
-        # Same suppression as the listing above, and for the same reason: a host route has
-        # no VM, both calls fail identically, and two notes saying so on every host
-        # harvest is two notes nobody reads.
+        # Same suppression as the listing above, and for the same reason.
         detail = out.strip().splitlines()[-1] if out.strip() else f"exit {status}"
         notes.append(f"opencode export from {sandbox} failed ({detail})")
     return sources, notes
@@ -799,6 +810,10 @@ def _sbx_runner(sbx_cmd: str, timeout: float = 300) -> Callable[[list[str]], tup
             p = subprocess.run(  # noqa: S603
                 base + argv, capture_output=True, text=True, timeout=timeout
             )
+        except subprocess.TimeoutExpired:
+            # 124, as timeout(1) says it: the one failure after which asking sbx anything
+            # more can only repeat the wait.
+            return TIMED_OUT, f"sbx {argv[0]} timed out after {timeout:g} seconds"
         except (OSError, subprocess.SubprocessError) as exc:
             return 1, str(exc)
         # stdout is the payload for the export and the listing; stderr only matters when
@@ -833,7 +848,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--catalog", type=Path, default=None)
     ap.add_argument("--sandbox", default=None)
     ap.add_argument("--sbx-cmd", default=os.environ.get("HIVE_SBX_CMD", "sbx"))
-    ap.add_argument("--sbx-list-timeout", type=float, default=30)
+    ap.add_argument("--sbx-list-timeout", type=float,
+                    default=float(os.environ.get("HIVE_SBX_LIST_TIMEOUT", "30")))
     ap.add_argument("--home", type=Path, default=Path(os.path.expanduser("~")))
     ap.add_argument("--codex-home", type=Path,
                     default=Path(os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))))
@@ -872,9 +888,9 @@ def main(argv: list[str] | None = None) -> int:
         if status != 0:
             detail = listing.strip().splitlines()[0] if listing.strip() else f"exit {status}"
             notes.append(
-                f"sbx did not list its sandboxes ({detail}), so sandbox {args.sandbox!r} "
-                f"was not read; once sbx answers, rerun `hive-usage {args.task}` before "
-                "any `sbx prune`"
+                f"sbx did not list its sandboxes ({detail}). If this task ever ran in "
+                f"sandbox {args.sandbox!r}, it was not read: once sbx answers, rerun "
+                f"`hive-usage {args.task}` before any `sbx prune`"
             )
         elif args.sandbox in listing.split():
             staging = Path(tempfile.mkdtemp(prefix="hive-usage-"))

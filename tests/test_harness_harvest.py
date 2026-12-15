@@ -861,9 +861,44 @@ def test_a_listed_sandbox_is_read(tmp_path):
 def test_an_sbx_that_does_not_answer_is_asked_once_and_named(tmp_path, capsys):
     import time
     started = time.monotonic()
-    calls = _main_with_sbx(tmp_path, "sleep 10", "--sbx-list-timeout", "1")
+    calls = _main_with_sbx(tmp_path, "exec sleep 10", "--sbx-list-timeout", "1")
     assert time.monotonic() - started < 8
     assert calls == ["ls -q"]
     notes = json.loads(capsys.readouterr().out)["notes"]
     named = [n for n in notes if "hive-t" in n]
     assert named and "hive-usage" in named[0], notes
+
+
+def test_an_exec_that_times_out_is_not_followed_by_another(tmp_path):
+    """`sbx ls` can answer from local state while the daemon cannot enter a VM, so a
+    listed sandbox may still hang. One timed-out exec is evidence enough; a second
+    would only double the wait."""
+    from omegahive.harness.harvest import pull_sandbox_sources
+    calls: list[list[str]] = []
+
+    def runner(argv):
+        calls.append(argv)
+        return 124, "timed out after 300 seconds"
+
+    sources, notes = pull_sandbox_sources(
+        sandbox="hive-t", staging=tmp_path / "s", runner=runner)
+    assert len(calls) == 1
+    assert sources == []
+    assert notes and "hive-t" in notes[0] and "hive-usage" in notes[0]
+
+
+def test_the_runner_reports_a_timeout_as_124(tmp_path):
+    from omegahive.harness.harvest import _sbx_runner
+    sbx = tmp_path / "sbx"
+    sbx.write_text("#!/bin/sh\nexec sleep 10\n")
+    sbx.chmod(0o755)
+    status, out = _sbx_runner(str(sbx), timeout=0.5)(["ls", "-q"])
+    assert status == 124 and "timed out" in out
+
+
+def test_the_listing_timeout_can_be_set_from_the_environment(tmp_path, monkeypatch, capsys):
+    import time
+    monkeypatch.setenv("HIVE_SBX_LIST_TIMEOUT", "1")
+    started = time.monotonic()
+    _main_with_sbx(tmp_path, "exec sleep 10")
+    assert time.monotonic() - started < 8
