@@ -820,3 +820,56 @@ def test_the_evidence_does_not_live_where_cleanup_deletes(tmp_path):
     assert not str(ref).startswith(str(root)), ref
     assert ref.exists()
     assert not (root / "run" / "usage").exists()
+
+
+# --- whether a harvest asks sbx at all (see `_launched_on_host`) ------------------------
+
+def _main_with_recording_sbx(tmp_path: Path, *, catalog_routes, identity):
+    from harness_fixtures import catalog_bytes
+    from omegahive.harness.harvest import main
+
+    log = tmp_path / "sbx-calls"
+    sbx = tmp_path / "sbx"
+    sbx.write_text(f'#!/bin/sh\necho "$@" >> {log}\n'
+                   'echo "ERROR: no sandbox named \'hive-t\'"\nexit 1\n')
+    sbx.chmod(0o755)
+    cat = tmp_path / "routes.json"
+    cat.write_bytes(catalog_bytes(*catalog_routes))
+    argv = ["--task", "t", "--task-root", str(task_root(tmp_path)), "--worker", "sess-t",
+            "--evidence-root", str(tmp_path / "evidence"), "--catalog", str(cat),
+            "--sandbox", "hive-t", "--sbx-cmd", str(sbx),
+            "--home", str(tmp_path / "home"), "--codex-home", str(tmp_path / "codex")]
+    if identity is not None:
+        argv += ["--identity", json.dumps(identity)]
+    assert main(argv) == 0
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _routes():
+    from harness_fixtures import route, runner
+    return [route(name="host-route", runner=runner(executable="codex")),
+            route(name="vm-route", runner=runner(executable="sbx"))]
+
+
+def test_a_host_route_task_never_asks_sbx(tmp_path):
+    calls = _main_with_recording_sbx(
+        tmp_path, catalog_routes=_routes(), identity={"route": "host-route"})
+    assert calls == []
+
+
+def test_a_sandboxed_route_task_still_reads_its_vm(tmp_path):
+    calls = _main_with_recording_sbx(
+        tmp_path, catalog_routes=_routes(), identity={"route": "vm-route"})
+    assert calls and all("hive-t" in c for c in calls)
+
+
+def test_a_task_with_no_recorded_route_still_probes(tmp_path):
+    """Tasks launched before the route was recorded: whether they had a VM is unknown."""
+    calls = _main_with_recording_sbx(tmp_path, catalog_routes=_routes(), identity=None)
+    assert calls
+
+
+def test_a_route_the_catalog_no_longer_has_still_probes(tmp_path):
+    calls = _main_with_recording_sbx(
+        tmp_path, catalog_routes=_routes(), identity={"route": "retired-route"})
+    assert calls

@@ -808,6 +808,29 @@ def _sbx_runner(sbx_cmd: str) -> Callable[[list[str]], tuple[int, str]]:
     return run
 
 
+def _launched_on_host(catalog_path: Path | None, work_identity: dict[str, Any] | None) -> bool:
+    """True only when the work route is one the catalog still names, with a runner other
+    than sbx, so the launch made no VM and there is nothing for sbx to answer.
+
+    Asking sbx about a host route can only cost time: an unhealthy sbx daemon held a codex
+    task's close for ten minutes (2026-12-15) on two probes that could only have answered
+    "no sandbox named". Anything this cannot establish (no recorded route, a catalog that
+    no longer names it or cannot be read) answers False and the harvest still probes,
+    because a VM that is not read before `sbx prune` loses its evidence for good.
+    """
+    from omegahive.harness.records import RefusalError, load_catalog
+
+    route_name = (work_identity or {}).get("route")
+    if not route_name or not catalog_path or not catalog_path.is_file():
+        return False
+    try:
+        catalog = load_catalog(catalog_path.read_bytes())
+    except RefusalError:
+        return False
+    named = [r for r in catalog.routes if r.name == route_name]
+    return len(named) == 1 and named[0].runner.executable != "sbx"
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import os
@@ -860,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
         task_root=args.task_root, home=args.home, codex_home=args.codex_home
     )
     sandbox_sources: list[Source] = []
-    if args.sandbox:
+    if args.sandbox and not _launched_on_host(args.catalog, work_identity):
         staging = Path(tempfile.mkdtemp(prefix="hive-usage-"))
         sandbox_sources, pull_notes = pull_sandbox_sources(
             sandbox=args.sandbox, staging=staging, runner=_sbx_runner(args.sbx_cmd)
