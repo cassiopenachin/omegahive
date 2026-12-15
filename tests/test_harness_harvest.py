@@ -820,3 +820,85 @@ def test_the_evidence_does_not_live_where_cleanup_deletes(tmp_path):
     assert not str(ref).startswith(str(root)), ref
     assert ref.exists()
     assert not (root / "run" / "usage").exists()
+
+
+# --- whether a harvest enters sbx at all -------------------------------------------------
+#
+# One `sbx ls -q`, on a short timeout, decides it: a VM that exists is read whatever route
+# the task ran on (a reassigned task may still have its first attempt's VM), one that does
+# not is skipped in silence, and an sbx that does not answer costs one short wait and a
+# note, instead of two five-minute probes (2026-12-15: a codex task's close held ten
+# minutes by an unhealthy daemon).
+
+def _main_with_sbx(tmp_path: Path, script: str, *extra: str):
+    from omegahive.harness.harvest import main
+
+    log = tmp_path / "sbx-calls"
+    sbx = tmp_path / "sbx"
+    sbx.write_text(f'#!/bin/sh\necho "$@" >> {log}\n{script}\n')
+    sbx.chmod(0o755)
+    argv = ["--task", "t", "--task-root", str(task_root(tmp_path)), "--worker", "sess-t",
+            "--evidence-root", str(tmp_path / "evidence"),
+            "--sandbox", "hive-t", "--sbx-cmd", str(sbx),
+            "--home", str(tmp_path / "home"), "--codex-home", str(tmp_path / "codex"),
+            *extra]
+    assert main(argv) == 0
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_a_sandbox_sbx_does_not_list_is_never_entered(tmp_path, capsys):
+    calls = _main_with_sbx(tmp_path, '[ "$1" = ls ] && { echo hive-other; exit 0; }; exit 1')
+    assert calls == ["ls -q"]
+    assert not [n for n in json.loads(capsys.readouterr().out)["notes"] if "hive-t" in n]
+
+
+def test_a_listed_sandbox_is_read(tmp_path):
+    calls = _main_with_sbx(tmp_path, '[ "$1" = ls ] && { echo hive-t; exit 0; }; exit 0')
+    assert calls[0] == "ls -q"
+    assert any(c.startswith("exec hive-t") for c in calls[1:])
+
+
+def test_an_sbx_that_does_not_answer_is_asked_once_and_named(tmp_path, capsys):
+    import time
+    started = time.monotonic()
+    calls = _main_with_sbx(tmp_path, "exec sleep 10", "--sbx-list-timeout", "1")
+    assert time.monotonic() - started < 8
+    assert calls == ["ls -q"]
+    notes = json.loads(capsys.readouterr().out)["notes"]
+    named = [n for n in notes if "hive-t" in n]
+    assert named and "hive-usage" in named[0], notes
+
+
+def test_an_exec_that_times_out_is_not_followed_by_another(tmp_path):
+    """`sbx ls` can answer from local state while the daemon cannot enter a VM, so a
+    listed sandbox may still hang. One timed-out exec is evidence enough; a second
+    would only double the wait."""
+    from omegahive.harness.harvest import pull_sandbox_sources
+    calls: list[list[str]] = []
+
+    def runner(argv):
+        calls.append(argv)
+        return 124, "timed out after 300 seconds"
+
+    sources, notes = pull_sandbox_sources(
+        sandbox="hive-t", staging=tmp_path / "s", runner=runner)
+    assert len(calls) == 1
+    assert sources == []
+    assert notes and "hive-t" in notes[0] and "hive-usage" in notes[0]
+
+
+def test_the_runner_reports_a_timeout_as_124(tmp_path):
+    from omegahive.harness.harvest import _sbx_runner
+    sbx = tmp_path / "sbx"
+    sbx.write_text("#!/bin/sh\nexec sleep 10\n")
+    sbx.chmod(0o755)
+    status, out = _sbx_runner(str(sbx), timeout=0.5)(["ls", "-q"])
+    assert status == 124 and "timed out" in out
+
+
+def test_the_listing_timeout_can_be_set_from_the_environment(tmp_path, monkeypatch, capsys):
+    import time
+    monkeypatch.setenv("HIVE_SBX_LIST_TIMEOUT", "1")
+    started = time.monotonic()
+    _main_with_sbx(tmp_path, "exec sleep 10")
+    assert time.monotonic() - started < 8
