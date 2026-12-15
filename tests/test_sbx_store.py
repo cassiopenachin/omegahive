@@ -1,0 +1,200 @@
+"""sbx keeps its credentials in its file store, never in the desktop's login keyring.
+
+sbx uses the Secret Service whenever it can reach a session bus, and on a host reached over
+SSH the login keyring it finds there is locked whenever gnome-keyring has restarted: sbx
+then waits on an unlock prompt nobody can answer and every sandboxed route hangs
+(2026-09-08, 2026-12-14). Hiding the bus from every sbx process puts it on its file store
+for good, and leaves the keyring to the desktop.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+WRAPPER = REPO / "scripts" / "bin" / "sbx"
+STORE = REPO / "scripts" / "sbx-store.sh"
+HIDDEN = "unix:path=/nonexistent"
+
+
+def _stub(bindir: Path, name: str, body: str) -> Path:
+    bindir.mkdir(parents=True, exist_ok=True)
+    p = bindir / name
+    p.write_text("#!/usr/bin/env bash\n" + body + "\n")
+    p.chmod(0o755)
+    return p
+
+
+def _usr_bin_without_sbx(tmp_path: Path) -> Path:
+    """This host's /usr/bin minus sbx, so a test can be a host with no sbx installed."""
+    no_sbx = tmp_path / "usr-bin"
+    no_sbx.mkdir()
+    for name in os.listdir("/usr/bin"):
+        if name != "sbx":
+            (no_sbx / name).symlink_to(Path("/usr/bin") / name)
+    return no_sbx
+
+
+# --- the wrapper ---------------------------------------------------------------------------
+
+def _real_sbx(tmp_path: Path) -> Path:
+    """A stand-in for the real sbx that reports the bus it was given and its arguments."""
+    return _stub(tmp_path / "real", "sbx",
+                 'echo "bus=${DBUS_SESSION_BUS_ADDRESS-unset} args=$*"')
+
+
+def test_the_wrapper_hides_the_bus_and_runs_the_real_sbx(tmp_path):
+    real = _real_sbx(tmp_path)
+    env = {**os.environ, "PATH": f"{WRAPPER.parent}:{real.parent}:/usr/bin:/bin",
+           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+    out = subprocess.run([str(WRAPPER), "ls", "-q"], env=env, capture_output=True,
+                         text=True, timeout=10)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == f"bus={HIDDEN} args=ls -q"
+
+
+def test_a_link_to_the_wrapper_earlier_on_path_does_not_loop(tmp_path):
+    """The operator's ~/.local/bin/sbx is a link to the wrapper, and the hive scripts also
+    put the wrapper's own directory on PATH; the wrapper must skip every copy of itself."""
+    real = _real_sbx(tmp_path)
+    link_dir = tmp_path / "local-bin"
+    link_dir.mkdir()
+    (link_dir / "sbx").symlink_to(WRAPPER)
+    env = {**os.environ,
+           "PATH": f"{WRAPPER.parent}:{link_dir}:{real.parent}:/usr/bin:/bin"}
+    out = subprocess.run([str(link_dir / "sbx"), "version"], env=env, capture_output=True,
+                         text=True, timeout=10)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == f"bus={HIDDEN} args=version"
+
+
+def test_the_wrapper_says_so_when_there_is_no_real_sbx(tmp_path):
+    env = {**os.environ, "PATH": f"{WRAPPER.parent}:{_usr_bin_without_sbx(tmp_path)}"}
+    out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
+                         timeout=10)
+    assert out.returncode == 127
+    assert "no sbx" in out.stderr
+
+
+def test_the_hive_scripts_reach_sbx_through_the_wrapper():
+    """Every script that sources hive-common.sh, and so every `sbx` call in it (including
+    ones run through `timeout`, which a shell function would miss)."""
+    out = subprocess.run(
+        ["bash", "-c", f'source "{REPO}/scripts/hive-common.sh"; command -v sbx'],
+        capture_output=True, text=True, cwd=REPO, timeout=30)
+    assert out.stdout.strip() == str(WRAPPER), out.stderr
+
+
+def test_a_sandboxed_worker_window_runs_the_wrapper_by_absolute_path():
+    """The tmux server's PATH holds neither ~/bin nor the scripts, so the window's command
+    must name the wrapper itself."""
+    body = (REPO / "scripts" / "hive-launch").read_text()
+    assert 'ARGV=("$HIVE_SBX_WRAPPER")' in body
+
+
+def test_deploy_checks_reaches_sbx_through_the_wrapper():
+    body = (REPO / "scripts" / "deploy_checks.sh").read_text()
+    assert 'PATH="$HIVE_SBX_BIN:$PATH"' in body
+    assert body.index('PATH="$HIVE_SBX_BIN:$PATH"') < body.index("timeout 30 sbx ls")
+
+
+# --- seeing a process that can still reach the keyring --------------------------------------
+
+def _unhidden(tmp_path: Path, procs: dict[str, dict[str, str]]) -> list[str]:
+    """Run sbx_unhidden_pids over a fake /proc holding `procs` (pid -> environment)."""
+    proc_root = tmp_path / "proc"
+    for pid, environ in procs.items():
+        (proc_root / pid).mkdir(parents=True)
+        (proc_root / pid / "environ").write_bytes(
+            b"".join(f"{k}={v}".encode() + b"\0" for k, v in environ.items()))
+    bindir = tmp_path / "bin"
+    _stub(bindir, "pgrep", "echo " + " ".join(procs))
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
+           "HIVE_PROC_ROOT": str(proc_root)}
+    out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_unhidden_pids'], env=env,
+                         capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.split()
+
+
+def test_every_sbx_process_with_the_bus_hidden_passes(tmp_path):
+    assert _unhidden(tmp_path, {"200": {"DBUS_SESSION_BUS_ADDRESS": HIDDEN},
+                                "201": {"DBUS_SESSION_BUS_ADDRESS": HIDDEN}}) == []
+
+
+def test_a_process_that_sees_the_bus_is_named(tmp_path):
+    """One caller that still sees the bus reads the keyring while the rest read the file:
+    the split that gave every `sbx create` a 401 on 2026-12-02."""
+    assert _unhidden(tmp_path, {
+        "200": {"DBUS_SESSION_BUS_ADDRESS": HIDDEN},
+        "201": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"},
+        "202": {"HOME": "/home/x"},          # unset: godbus falls back to the runtime dir
+    }) == ["201", "202"]
+
+
+def test_no_running_sbx_is_nothing_to_report(tmp_path):
+    assert _unhidden(tmp_path, {}) == []
+
+
+def test_the_fix_text_names_the_unit_the_link_and_the_one_time_move():
+    out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_file_store_fix_text'],
+                         capture_output=True, text=True, cwd=REPO, timeout=30).stdout
+    assert "systemctl --user restart sbx-daemon" in out
+    assert "scripts/bin/sbx" in out and "~/.local/bin/sbx" in out
+    assert "README-sbx.md" in out
+
+
+# --- where the check runs ------------------------------------------------------------------
+
+def _launch_fn(body: str) -> str:
+    fn = body[body.index("require_sbx_file_store() {"):]
+    return fn[:fn.index("\n}\n")]
+
+
+def test_the_launcher_refuses_a_sandboxed_route_while_a_sbx_process_sees_the_bus():
+    fn = _launch_fn((REPO / "scripts" / "hive-launch").read_text())
+    # Only for routes that build a VM: a host route never asks sbx for anything.
+    assert fn.index('[ "$EXECUTABLE" = "sbx" ]') < fn.index("sbx_unhidden_pids")
+    assert "die " in fn and "sbx_file_store_fix_text" in fn
+
+
+def test_the_store_check_runs_before_check_returns_and_before_the_clones():
+    """`--check` passed on 2026-09-10 and the launch then died at `sbx create`, after the
+    clones. A preflight that cannot see the fault the launch will hit is not preflighting."""
+    body = (REPO / "scripts" / "hive-launch").read_text()
+    call = body.index('\n[ -n "${HIVE_SKIP_SBX_STORE_CHECK:-}" ] || require_sbx_file_store\n')
+    assert call < body.index('if [ -n "$CHECK_ONLY" ]; then')
+    assert call < body.index('git clone --quiet "$WS_HUB"')
+
+
+def test_the_launcher_and_deploy_checks_share_the_store_helpers():
+    for script in ("hive-launch", "deploy_checks.sh"):
+        body = (REPO / "scripts" / script).read_text()
+        assert "sbx_unhidden_pids" in body, script
+        assert "sbx_file_store_fix_text" in body, script
+        assert "busctl" not in body, f"{script} still asks the keyring"
+    checks = (REPO / "scripts" / "deploy_checks.sh").read_text()
+    # The small file only: sourcing hive-common.sh would also load the deployment policy.
+    assert "source scripts/sbx-store.sh" in checks
+    assert "source scripts/hive-common.sh" not in checks
+
+
+def test_the_daemon_unit_hides_the_bus():
+    unit = (REPO / "deploy" / "systemd" / "sbx-daemon.service").read_text()
+    assert f"Environment=DBUS_SESSION_BUS_ADDRESS={HIDDEN}" in unit
+    assert (REPO / "scripts" / "sbx-store.sh").read_text().count(f'"{HIDDEN}"') == 1
+    assert HIDDEN in WRAPPER.read_text()
+
+
+def test_the_wrapper_does_not_count_as_an_installed_sbx(tmp_path):
+    """A launch refuses a missing executable before anything is built. The wrapper being on
+    PATH must not make a host with no sbx look like one that has it."""
+    no_sbx = _usr_bin_without_sbx(tmp_path)
+    out = subprocess.run(
+        ["bash", "-c", f'source "{REPO}/scripts/hive-common.sh"; '
+                       'require_executable sbx vm-route; echo reached'],
+        env={**os.environ, "PATH": str(no_sbx)}, capture_output=True, text=True,
+        cwd=REPO, timeout=30)
+    assert "reached" not in out.stdout
+    assert "not on PATH" in out.stderr, out.stderr
