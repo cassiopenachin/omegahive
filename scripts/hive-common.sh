@@ -28,9 +28,9 @@ set -euo pipefail
 # Every `sbx` a hive script runs, including through `timeout` or `command`, is the wrapper
 # that hides the session bus, so sbx keeps its credentials in its file store and never in
 # the login keyring (scripts/sbx-store.sh says why).
-HIVE_SBX_BIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bin"
-HIVE_SBX_WRAPPER="$HIVE_SBX_BIN/sbx"
-PATH="$HIVE_SBX_BIN:$PATH"
+# shellcheck source=scripts/sbx-store.sh
+source "$(dirname "${BASH_SOURCE[0]}")/sbx-store.sh"
+sbx_use_wrapper
 
 # --- the deployment policy (salvage plan D3) ------------------------------------
 # One operator-owned file states what this deployment is; the parser beside this checkout
@@ -222,8 +222,8 @@ present_executables_json() {  # present_executables_json <catalog-path>
 # deterministic failure, which is exactly the class the doctrine says launch still
 # refuses — and finding out from a preflight beats finding out from a dead pane.
 require_executable() {  # require_executable <executable> <route-name>
-  # Looked up without the hive's own bin: its sbx wrapper is not an installed sbx.
-  PATH="${PATH//"$HIVE_SBX_BIN:"/}" command -v "$1" >/dev/null 2>&1 \
+  # The hive's sbx wrapper, and any link to it, is not an installed sbx.
+  if [ "$1" = "sbx" ]; then sbx_real_path >/dev/null; else command -v "$1" >/dev/null 2>&1; fi \
     || die "route '$2' names the executable '$1', which is not on PATH.
   Catalog presence authorizes a runner; it cannot install one. Fix the route's
   runner.executable in $HIVE_ROUTE_CATALOG, or install the harness."

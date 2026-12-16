@@ -20,7 +20,7 @@ SCRIPTS = REPO / "scripts"
 def rig(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("hive-abandon", "hive-common.sh"):
+    for name in ("hive-abandon", "hive-common.sh", "sbx-store.sh"):
         shutil.copy2(SCRIPTS / name, scripts / name)
     log = tmp_path / "calls.log"
     (scripts / "hive-usage").write_text(

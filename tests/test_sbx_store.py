@@ -95,19 +95,25 @@ def test_a_sandboxed_worker_window_runs_the_wrapper_by_absolute_path():
 
 def test_deploy_checks_reaches_sbx_through_the_wrapper():
     body = (REPO / "scripts" / "deploy_checks.sh").read_text()
-    assert 'PATH="$HIVE_SBX_BIN:$PATH"' in body
-    assert body.index('PATH="$HIVE_SBX_BIN:$PATH"') < body.index("timeout 30 sbx ls")
+    assert "sbx_use_wrapper" in body
+    assert body.index("sbx_use_wrapper") < body.index("timeout 30 sbx ls")
 
 
 # --- seeing a process that can still reach the keyring --------------------------------------
 
-def _unhidden(tmp_path: Path, procs: dict[str, dict[str, str]]) -> list[str]:
-    """Run sbx_unhidden_pids over a fake /proc holding `procs` (pid -> environment)."""
+def _unhidden(tmp_path: Path, procs: dict[str, dict[str, str] | None],
+              exes: dict[str, str] | None = None) -> list[str]:
+    """Run sbx_unhidden_pids over a fake /proc holding `procs` (pid -> environment; None
+    for a process that exited after pgrep listed it). `exes` overrides a pid's executable,
+    which is otherwise the real sbx."""
     proc_root = tmp_path / "proc"
     for pid, environ in procs.items():
+        if environ is None:
+            continue
         (proc_root / pid).mkdir(parents=True)
         (proc_root / pid / "environ").write_bytes(
             b"".join(f"{k}={v}".encode() + b"\0" for k, v in environ.items()))
+        (proc_root / pid / "exe").symlink_to((exes or {}).get(pid, "/usr/bin/sbx"))
     bindir = tmp_path / "bin"
     _stub(bindir, "pgrep", "echo " + " ".join(procs))
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
@@ -115,6 +121,7 @@ def _unhidden(tmp_path: Path, procs: dict[str, dict[str, str]]) -> list[str]:
     out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_unhidden_pids'], env=env,
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
+    assert out.stderr == "", out.stderr
     return out.stdout.split()
 
 
@@ -133,6 +140,18 @@ def test_a_process_that_sees_the_bus_is_named(tmp_path):
     }) == ["201", "202"]
 
 
+def test_the_wrapper_itself_is_not_mistaken_for_an_sbx_that_sees_the_bus(tmp_path):
+    """The wrapper is a shell script named sbx; for a moment before it execs the real sbx,
+    pgrep finds it with the caller's environment."""
+    assert _unhidden(tmp_path, {"300": {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/x"}},
+                     exes={"300": "/usr/bin/dash"}) == []
+
+
+def test_an_sbx_that_exits_mid_check_is_not_reported(tmp_path):
+    assert _unhidden(tmp_path, {"200": {"DBUS_SESSION_BUS_ADDRESS": HIDDEN},
+                                "201": None}) == []
+
+
 def test_no_running_sbx_is_nothing_to_report(tmp_path):
     assert _unhidden(tmp_path, {}) == []
 
@@ -141,8 +160,10 @@ def test_the_fix_text_names_the_unit_the_link_and_the_one_time_move():
     out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_file_store_fix_text'],
                          capture_output=True, text=True, cwd=REPO, timeout=30).stdout
     assert "systemctl --user restart sbx-daemon" in out
-    assert "scripts/bin/sbx" in out and "~/.local/bin/sbx" in out
+    assert f"{REPO}/scripts/bin/sbx" in out and "~/.local/bin/sbx" in out
+    assert f"{REPO}/deploy/systemd/sbx-daemon.service" in out
     assert "README-sbx.md" in out
+    assert "HIVE_SKIP_SBX_STORE_CHECK" in out   # workers launched before the change
 
 
 # --- where the check runs ------------------------------------------------------------------
@@ -198,3 +219,33 @@ def test_the_wrapper_does_not_count_as_an_installed_sbx(tmp_path):
         cwd=REPO, timeout=30)
     assert "reached" not in out.stdout
     assert "not on PATH" in out.stderr, out.stderr
+
+
+def test_a_link_to_the_wrapper_does_not_count_as_an_installed_sbx(tmp_path):
+    """The operator's ~/.local/bin/sbx is a link to the wrapper, not an sbx."""
+    link_dir = tmp_path / "local-bin"
+    link_dir.mkdir()
+    (link_dir / "sbx").symlink_to(WRAPPER)
+    path = f"{link_dir}:{_usr_bin_without_sbx(tmp_path)}"
+    out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_real_path || echo none'],
+                         env={**os.environ, "PATH": path}, capture_output=True, text=True,
+                         timeout=30)
+    assert out.stdout.strip() == "none"
+
+
+def test_the_real_sbx_is_found_past_the_wrapper_and_its_links(tmp_path):
+    real = _real_sbx(tmp_path)
+    link_dir = tmp_path / "local-bin"
+    link_dir.mkdir()
+    (link_dir / "sbx").symlink_to(WRAPPER)
+    path = f"{WRAPPER.parent}:{link_dir}:{real.parent}:/usr/bin:/bin"
+    out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_real_path'],
+                         env={**os.environ, "PATH": path}, capture_output=True, text=True,
+                         timeout=30)
+    assert out.stdout.strip() == str(real)
+
+
+def test_cleanup_asks_for_a_real_sbx_not_for_the_wrapper():
+    body = (REPO / "scripts" / "hive-cleanup").read_text()
+    assert "command -v sbx" not in body
+    assert "sbx_real_path" in body

@@ -71,10 +71,7 @@ bad() { echo "[FAIL] $1"; FAIL=$((FAIL+1)); }
 # hive's wrapper, which hides the session bus, as hive-common.sh arranges for the others.
 # shellcheck source=scripts/sbx-store.sh
 source scripts/sbx-store.sh
-HIVE_SBX_BIN="$PWD/scripts/bin"
-HAVE_SBX=""
-command -v sbx >/dev/null 2>&1 && HAVE_SBX=1   # looked up before the wrapper is on PATH
-PATH="$HIVE_SBX_BIN:$PATH"
+sbx_use_wrapper
 
 # --- this run's own spine ---------------------------------------------------
 # `scratch_db.py new` creates the database and prints "<name> <DSN>" — both, so nothing here
@@ -350,7 +347,7 @@ fi
 #
 # SKIP, not FAIL, where sbx is absent: a host that configures no sandboxed route does not
 # need it, and this script runs on more than one host.
-if [ -z "$HAVE_SBX" ]; then
+if ! sbx_real_path >/dev/null; then
   echo "[SKIP] 9. sandbox runtime: no sbx on PATH — this host runs no sandboxed route."
 elif [ ! -f "$CATALOG" ] || ! grep -q '"executable": *"sbx"' "$CATALOG" 2>/dev/null; then
   echo "[SKIP] 9. sandbox runtime: no route in $CATALOG runs under sbx."

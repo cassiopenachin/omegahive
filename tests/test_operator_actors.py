@@ -28,7 +28,7 @@ RESULT_REF = "projects/p/reports/t1-result.md@" + "a" * 40
 def rig(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("hive-close", "hive-abandon", "hive-common.sh"):
+    for name in ("hive-close", "hive-abandon", "hive-common.sh", "sbx-store.sh"):
         shutil.copy2(SCRIPTS / name, scripts / name)
     log = tmp_path / "emits.jsonl"
     for name in ("hive-usage", "hive-metrics", "hive-score"):

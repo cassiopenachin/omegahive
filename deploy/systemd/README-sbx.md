@@ -68,8 +68,10 @@ sandbox, which mounts only its task's directories.
 Once per host, with no sandboxed worker running:
 
 1. Sign out through the **real** bus, so that a caller the change missed fails as "not
-   authenticated" rather than half-working on the old session: `/usr/bin/sbx logout`.
-   It also stops every running sandbox.
+   authenticated" rather than half-working on the old session: `timeout 60 /usr/bin/sbx logout`.
+   It also stops every running sandbox. On a host whose login keyring is locked, this
+   times out on the unlock prompt; go on regardless, since a caller the change missed
+   then hangs on the same prompt and the store check names it.
 2. Install the unit and restart the daemon:
    ```
    cp deploy/systemd/sbx-daemon.service ~/.config/systemd/user/

@@ -116,6 +116,7 @@ def _shell(tmp_path: Path, policy: Path, **env: str) -> dict[str, str]:
     (root / "scripts").mkdir(parents=True, exist_ok=True)
     (root / "src" / "omegahive").mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / "scripts" / "hive-common.sh", root / "scripts" / "hive-common.sh")
+    shutil.copy2(REPO / "scripts" / "sbx-store.sh", root / "scripts" / "sbx-store.sh")
     shutil.copy2(PARSER, root / "src" / "omegahive" / "deployment.py")
     script = (f'source "{root}/scripts/hive-common.sh"; '
               + "; ".join(f'printf "%s\\t%s\\n" {v} "${v}"' for v in SHELL_VARS))
