@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily OmegaHive off-host backup copy
+
+[Timer]
+# After the pg dump (03:00) and the bundle and archive (03:15, up to 5 minutes' delay), so
+# the night's set is finished before it is uploaded.
+OnCalendar=*-*-* 03:45:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target
