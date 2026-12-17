@@ -324,7 +324,7 @@ else
   printf '%s\n' "$ROUTES_OUT" | sed 's/^/       /'
   bad "8. route catalog: the deployed image REFUSES $CATALOG (above).
        The catalog and the image disagree about the schema. Rebuild and recreate:
-         podman compose build && podman compose up -d
+         podman compose build && podman compose up -d notifier ui
        A launch will keep working meanwhile — hive-launch reads the catalog with jq — so
        this is the only check that sees it."
 fi
@@ -570,7 +570,9 @@ else
        working tree $HOST_PKG   image $IMG_PKG
        Everything that reads the spine through the container — hive-routes, board-view,
        report — is running older code than the scripts beside it. Rebuild and recreate:
-         ${DC[*]} build && ${DC[*]} up -d
+         ${DC[*]} build && ${DC[*]} up -d notifier ui
+       Name the services: without them, compose also runs every one-shot service (seed,
+       worker, test, the deploy checks) against the durable spine.
        Note that this compares the WORKING TREE, so it also fails when the tree carries
        uncommitted changes the image cannot have; that is the honest answer, not a bug."
 fi
