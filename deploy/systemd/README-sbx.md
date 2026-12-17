@@ -21,9 +21,10 @@ routes work while you are logged in and not otherwise.
 The unit restarts the daemon only when it fails. `sbx logout` and `sbx daemon stop` stop it
 cleanly, and any later sbx command would then start a daemon of its own that nothing
 supervises. The hive's wrapper (`scripts/bin/sbx`, section 2) prevents that: when the unit
-is stopped and no daemon runs, it starts the unit before running the command. It leaves a
-failed unit down, so the failure stays visible in `systemctl --user status sbx-daemon`.
-Check 9 of `scripts/deploy_checks.sh` fails while a daemon runs outside the unit; hand it
+is stopped or failed and no daemon runs, it starts the unit and waits for its daemon before
+running the command. It starts the unit once per command, so a daemon that keeps failing
+does not spin; the wrapper prints systemd's refusal, and the failures stay in
+`journalctl --user -u sbx-daemon`. Check 9 of `scripts/deploy_checks.sh` fails while a daemon runs outside the unit; hand it
 over, with no sandboxed worker running, by `/usr/bin/sbx daemon stop` and then
 `systemctl --user start sbx-daemon`.
 
