@@ -9,6 +9,7 @@ for good, and leaves the keyring to the desktop.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -249,3 +250,33 @@ def test_cleanup_asks_for_a_real_sbx_not_for_the_wrapper():
     body = (REPO / "scripts" / "hive-cleanup").read_text()
     assert "command -v sbx" not in body
     assert "sbx_real_path" in body
+
+
+def _other_checkout_wrapper(tmp_path: Path) -> Path:
+    """The same wrapper in another checkout: a worktree, or a test rig's copy. Its path
+    differs, so only its content says it is a wrapper."""
+    other = tmp_path / "other-checkout" / "scripts" / "bin"
+    other.mkdir(parents=True)
+    shutil.copy2(WRAPPER, other / "sbx")
+    return other / "sbx"
+
+
+def test_two_checkouts_wrappers_on_path_reach_the_real_sbx(tmp_path):
+    """A worktree's scripts put its wrapper first; ~/.local/bin/sbx links to the main
+    checkout's. Each took the other for the real sbx and they exec'd each other forever."""
+    real = _real_sbx(tmp_path)
+    other = _other_checkout_wrapper(tmp_path)
+    env = {**os.environ, "PATH": f"{WRAPPER.parent}:{other.parent}:{real.parent}:/usr/bin:/bin"}
+    out = subprocess.run([str(WRAPPER), "version"], env=env, capture_output=True, text=True,
+                         timeout=10)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == f"bus={HIDDEN} args=version"
+
+
+def test_sbx_real_path_skips_another_checkouts_wrapper(tmp_path):
+    real = _real_sbx(tmp_path)
+    other = _other_checkout_wrapper(tmp_path)
+    out = subprocess.run(["bash", "-c", f'source "{STORE}"; sbx_real_path'],
+                         env={**os.environ, "PATH": f"{other.parent}:{real.parent}:/usr/bin:/bin"},
+                         capture_output=True, text=True, timeout=10)
+    assert out.stdout.strip() == str(real)
