@@ -7,7 +7,9 @@
 # put this directory first on PATH, and a sandboxed worker's window runs this file by its
 # absolute path. The operator links it as ~/.local/bin/sbx. The daemon's unit sets the same
 # value. A path that does not exist, rather than an unset variable: with none set, the
-# D-Bus library falls back to $XDG_RUNTIME_DIR/bus and finds the keyring anyway.
+# D-Bus library falls back to $XDG_RUNTIME_DIR/bus and finds the keyring anyway. The
+# caller's own value is kept for systemctl, below, which may need the bus to reach the unit.
+caller_bus=${DBUS_SESSION_BUS_ADDRESS-}
 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 export DBUS_SESSION_BUS_ADDRESS
 
@@ -34,34 +36,52 @@ fi
 # The daemon sbx talks to must be the sbx-daemon unit's. `sbx logout` stops the daemon, which
 # exits 0, so the unit's Restart=on-failure leaves it down; the next sbx command then starts
 # a daemon of its own that systemd does not supervise (2026-12-16). So when the unit is
-# installed and stopped, and no daemon runs, the wrapper starts the unit and waits for its
-# daemon. It never stops a daemon, because that may end the sandboxes it runs, and it leaves
-# a failed unit down and visible, as the unit intends. `sbx daemon ...` passes straight
+# installed but stopped or failed, and no daemon answers, the wrapper starts the unit and
+# waits for its daemon. A unit that is active but whose daemon does not answer yet (just
+# started, by this wrapper in another process) is waited for too. The wrapper never stops a
+# daemon, because that may end the sandboxes it runs. `sbx daemon ...` passes straight
 # through, so stopping the daemon does not first start it. A host without the unit, or
-# without a user manager, runs sbx exactly as before.
+# without a user manager, runs sbx exactly as before. `sbx daemon status` only reports: it
+# never starts a daemon.
+#
+# When the unit cannot bring up a daemon, the command still runs and sbx starts one of its
+# own: a sandboxed route that works unsupervised beats one that does not work, and check 9 of
+# deploy_checks.sh reports the daemon outside the unit.
+user_systemctl() {
+  if [ -n "$caller_bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS=$caller_bus systemctl --user "$@"
+  else
+    env -u DBUS_SESSION_BUS_ADDRESS systemctl --user "$@"
+  fi
+}
 daemon_up() { "$real" daemon status 2>/dev/null | grep -q '^Status: running'; }
+subcommand() {
+  for a in "$@"; do
+    case $a in -*) ;; *) echo "$a"; return ;; esac
+  done
+}
 supervise() {
-  [ "${1-}" = daemon ] && return 0
-  state=$(systemctl --user show -p LoadState -p ActiveState sbx-daemon 2>/dev/null) || return 0
+  [ "$(subcommand "$@")" = daemon ] && return 0
+  state=$(user_systemctl show -p LoadState -p ActiveState sbx-daemon 2>/dev/null) || return 0
   case "$state" in *LoadState=loaded*) ;; *) return 0 ;; esac
   case "$state" in
-    *ActiveState=active*) return 0 ;;
-    *ActiveState=failed*)
-      echo "sbx (hive wrapper): the sbx-daemon unit has failed; see 'journalctl --user -u sbx-daemon'" >&2
-      return 0 ;;
-    *ActiveState=inactive*)
+    *ActiveState=active*)
+      daemon_up && return 0 ;;
+    *ActiveState=inactive*|*ActiveState=failed*)
       if daemon_up; then
         echo "sbx (hive wrapper): an sbx daemon runs outside the sbx-daemon unit, so nothing restarts it if it ends." >&2
         echo "  With no sandboxed worker running: $real daemon stop; systemctl --user start sbx-daemon" >&2
         return 0
       fi
-      systemctl --user start sbx-daemon 2>/dev/null || true ;;
+      if ! err=$(user_systemctl start sbx-daemon 2>&1); then
+        echo "sbx (hive wrapper): could not start the sbx-daemon unit: $err" >&2
+        return 0
+      fi ;;
   esac
-  # Started above, or already activating: wait for the daemon to answer.
   n=0
   while [ "$n" -lt "${HIVE_SBX_DAEMON_WAIT:-15}" ]; do
-    daemon_up && return 0
     sleep 1
+    daemon_up && return 0
     n=$((n + 1))
   done
   echo "sbx (hive wrapper): the sbx-daemon unit did not bring up a daemon; see 'journalctl --user -u sbx-daemon'" >&2

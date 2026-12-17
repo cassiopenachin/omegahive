@@ -45,6 +45,7 @@ def _real_sbx(tmp_path: Path) -> Path:
     reach the host's own unit."""
     _stub(tmp_path / "real", "systemctl", "echo LoadState=loaded; echo ActiveState=active")
     return _stub(tmp_path / "real", "sbx",
+                 '[ "$*" = "daemon status" ] && { echo "Status: running"; exit 0; }\n'
                  'echo "bus=${DBUS_SESSION_BUS_ADDRESS-unset} args=$*"')
 
 
@@ -292,23 +293,39 @@ def test_sbx_real_path_skips_another_checkouts_wrapper(tmp_path):
 # (2026-12-16). The wrapper starts the unit first, so the daemon sbx finds is always the unit's.
 
 def _daemon_rig(tmp_path: Path, unit: str, daemon: str = "stopped",
-                starts: bool = True) -> tuple[dict, Path]:
+                starts: bool = True, start_error: str = "", up_after: int = 0
+                ) -> tuple[dict, Path]:
     """A systemctl reporting `unit` (an ActiveState, or "not-found"), and an sbx whose
-    daemon is `daemon` until the unit is started (when `starts`). Both log their calls."""
+    daemon is `daemon` until the unit is started (when `starts`), or until `daemon status`
+    has been asked `up_after` times. A non-empty `start_error` makes the start fail with it.
+    Both log their calls; systemctl also logs the session bus it was given."""
     rig = tmp_path / "rig"
     log = tmp_path / "calls"
+    started = tmp_path / "started"
+    asked = tmp_path / "asked"
     if unit == "not-found":
         show = "echo LoadState=not-found; echo ActiveState=inactive"
     else:
         show = f"echo LoadState=loaded; echo ActiveState={unit}"
+    if start_error:
+        start = f'echo "{start_error}" >&2; exit 1'
+    else:
+        start = f'touch "{started}"' if starts else ":"
     _stub(rig, "systemctl", f"""echo "systemctl $*" >> "{log}"
+echo "bus=${{DBUS_SESSION_BUS_ADDRESS-unset}}" >> "{tmp_path / 'systemctl-bus'}"
 case "$*" in
   *show*) {show} ;;
-  *start*) {'touch "' + str(tmp_path / 'started') + '"' if starts else ':'} ;;
+  *start*) {start} ;;
 esac""")
     _stub(rig, "sbx", f"""echo "sbx $*" >> "{log}"
 if [ "$*" = "daemon status" ]; then
-  if [ -e "{tmp_path / 'started'}" ]; then echo "Status: running"; else echo "Status: {daemon}"; fi
+  echo x >> "{asked}"
+  n=$(wc -l < "{asked}")
+  if [ -e "{started}" ] || {{ [ {up_after} -gt 0 ] && [ "$n" -gt {up_after} ]; }}; then
+    echo "Status: running"
+  else
+    echo "Status: {daemon}"
+  fi
   exit 0
 fi
 echo "ran $*"
@@ -323,7 +340,7 @@ def _calls(log: Path) -> list[str]:
 
 
 def test_a_running_unit_is_left_alone(tmp_path):
-    env, log = _daemon_rig(tmp_path, "active")
+    env, log = _daemon_rig(tmp_path, "active", daemon="running")
     out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
                          timeout=10)
     assert out.returncode == 0, out.stderr
@@ -357,14 +374,52 @@ def test_a_daemon_outside_the_unit_is_reported_not_stopped(tmp_path):
     assert not any("start" in c or "stop" in c for c in _calls(log))
 
 
-def test_a_failed_unit_is_reported_not_restarted(tmp_path):
-    """A daemon that keeps failing should stay down and visible, as the unit intends."""
+def test_a_failed_unit_is_started_again(tmp_path):
+    """Left failed, the unit would hand the next command to a daemon sbx starts on its own.
+    One start per command is not a restart loop; systemd's start limit still applies."""
     env, log = _daemon_rig(tmp_path, "failed")
     out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
                          timeout=10)
     assert out.stdout.strip() == "ran ls"
-    assert "failed" in out.stderr and "journalctl" in out.stderr
-    assert not any(" start" in c for c in _calls(log))
+    assert "systemctl --user start sbx-daemon" in _calls(log)
+    assert out.stderr == ""
+
+
+def test_an_active_unit_whose_daemon_is_not_up_yet_is_waited_for(tmp_path):
+    """A unit is active once its process forks, before the daemon answers: another wrapper
+    that just started it must not hand sbx a moment with no daemon."""
+    env, log = _daemon_rig(tmp_path, "active", up_after=1)
+    out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
+                         timeout=10)
+    assert out.stdout.strip() == "ran ls"
+    assert out.stderr == ""
+    calls = _calls(log)
+    assert calls.count("sbx daemon status") == 2
+    assert calls[-1] == "sbx ls"
+    assert not any(" start" in c for c in calls)
+
+
+def test_a_refused_start_is_reported_without_waiting(tmp_path):
+    env, log = _daemon_rig(tmp_path, "failed", start_error="start request repeated too quickly")
+    env["HIVE_SBX_DAEMON_WAIT"] = "8"
+    out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
+                         timeout=5)
+    assert out.stdout.strip() == "ran ls"
+    assert "start request repeated too quickly" in out.stderr
+
+
+def test_systemctl_gets_the_callers_bus_and_sbx_the_hidden_one(tmp_path):
+    """systemctl may need the session bus to reach the user manager; only sbx must not
+    see it."""
+    env, log = _daemon_rig(tmp_path, "active", daemon="running")
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
+    subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True, timeout=10)
+    assert (tmp_path / "systemctl-bus").read_text().split() == [
+        "bus=unix:path=/run/user/1000/bus"]
+    env.pop("DBUS_SESSION_BUS_ADDRESS")
+    (tmp_path / "systemctl-bus").unlink()
+    subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True, timeout=10)
+    assert (tmp_path / "systemctl-bus").read_text().split() == ["bus=unset"]
 
 
 def test_a_host_without_the_unit_runs_sbx_as_before(tmp_path):
@@ -395,6 +450,14 @@ def test_daemon_commands_pass_straight_through(tmp_path):
     assert _calls(log) == ["sbx daemon stop"]
 
 
+def test_daemon_commands_after_a_global_flag_pass_straight_through(tmp_path):
+    env, log = _daemon_rig(tmp_path, "inactive")
+    out = subprocess.run([str(WRAPPER), "--debug", "daemon", "stop"], env=env,
+                         capture_output=True, text=True, timeout=10)
+    assert out.stdout.strip() == "ran --debug daemon stop"
+    assert _calls(log) == ["sbx --debug daemon stop"]
+
+
 def test_a_unit_that_never_comes_up_is_reported(tmp_path):
     env, log = _daemon_rig(tmp_path, "inactive", starts=False)
     out = subprocess.run([str(WRAPPER), "ls"], env=env, capture_output=True, text=True,
@@ -422,6 +485,17 @@ def test_the_units_own_daemon_is_not_outside_it(tmp_path):
 
 def test_no_daemon_is_not_a_daemon_outside_the_unit(tmp_path):
     assert not _outside(tmp_path, "inactive", "stopped")
+
+
+def test_a_daemon_with_its_unit_failed_is_outside_the_unit(tmp_path):
+    assert _outside(tmp_path, "failed", "running")
+
+
+def test_a_unit_in_transition_may_own_the_daemon(tmp_path):
+    """Activating, deactivating or restarting: the daemon that answers may be the unit's,
+    and check 9 must not tell the operator to stop it."""
+    for state in ("activating", "deactivating", "reloading"):
+        assert not _outside(tmp_path / state, state, "running")
 
 
 def test_a_host_without_the_unit_has_no_daemon_outside_it(tmp_path):
