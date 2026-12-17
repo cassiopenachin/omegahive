@@ -1,0 +1,11 @@
+[Unit]
+Description=OmegaHive off-host copy of the daily backups
+# When timers catch up together after a night off, upload only once both backups are done.
+After=omegahive-backup.service omegahive-bundle.service
+
+[Service]
+Type=oneshot
+Environment=OMEGAHIVE_BACKUP_DIR=%h/omegahive-backups
+Environment=OMEGAHIVE_OFFSITE_REMOTE=gdrive:omegahive-backups
+Environment=OMEGAHIVE_OFFSITE_KEEP_DAYS=14
+ExecStart=%h/.local/bin/omegahive-offsite

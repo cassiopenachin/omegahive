@@ -455,7 +455,8 @@ fi
 # An explicit map rather than a glob: the install renames (git_bundle.sh ->
 # omegahive-git-bundle), so nothing can derive one name from the other. A helper the host
 # has not installed is skipped, not failed -- not every deployment schedules every job.
-declare -A HELPERS=( ["deploy/git_bundle.sh"]="omegahive-git-bundle" )
+declare -A HELPERS=( ["deploy/git_bundle.sh"]="omegahive-git-bundle"
+                   ["deploy/offsite_copy.sh"]="omegahive-offsite" )
 HELPER_DIR="${OMEGAHIVE_HELPER_BIN:-$HOME/.local/bin}"
 HELPER_DRIFT=""
 HELPER_SEEN=0

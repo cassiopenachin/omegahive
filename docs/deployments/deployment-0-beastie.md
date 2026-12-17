@@ -58,9 +58,9 @@ and the deployment-#0 substrate slice needs far less.
 ## Backup
 
 Both stores, one host directory (`~/omegahive-backups`, bind-mounted at `/backups`), so
-one directory restores both and the operator pulls it over the tailnet
-(`rsync beastie:omegahive-backups/ …`). Both families rotate to the newest
-`OMEGAHIVE_BACKUP_KEEP` (default 14).
+one directory restores both. Both families rotate to the newest `OMEGAHIVE_BACKUP_KEEP`
+(default 14). The directory is copied off the host every night (below), and the operator
+can also pull it over the tailnet (`rsync beastie:omegahive-backups/ …`).
 
 - **Log store:** containerized `pg_dump` from the pinned postgres image
   (`compose --profile ops run --rm backup` → `scripts/pg_backup.sh`). Scheduled by
@@ -69,16 +69,29 @@ one directory restores both and the operator pulls it over the tailnet
   Jul 13 2026.
 - **Workspace:** `git bundle --all` of the bare hub (`deploy/git_bundle.sh`, installed to
   `~/.local/bin/omegahive-git-bundle`). Scheduled by `omegahive-bundle.timer` (daily 03:15).
-  The Mac clone is the live mirror; the bundle is the offline belt to it.
+  The Mac clone is the live mirror; the bundle is the offline belt to it. The same run
+  archives the host state no repository holds into `files-<ts>.tar.gz`: the paths in the
+  drop-in `deploy/systemd/omegahive-bundle.service.d/archive-sources.conf`, no secrets.
+- **Off-host copy:** `deploy/offsite_copy.sh` (installed to `~/.local/bin/omegahive-offsite`)
+  uploads the finished backups to `gdrive:omegahive-backups` with `rclone copy`, never a sync,
+  then removes remote files older than 14 days that this host no longer keeps. Scheduled by
+  `omegahive-offsite.timer` (daily 03:45). The Google Drive login is rclone's own
+  (`~/.config/rclone/rclone.conf`), which a rebuilt host needs before the first run:
+  `rclone config` and re-authorize the `gdrive` remote.
 
-Both timers are **systemd user timers** (linger on, so they run without a login session).
-To (re)install on a host:
+All three timers are **systemd user timers** (linger on, so they run without a login
+session). To (re)install on a host:
 ```sh
-cp deploy/systemd/omegahive-backup.* deploy/systemd/omegahive-bundle.* ~/.config/systemd/user/
+cp deploy/systemd/omegahive-backup.* deploy/systemd/omegahive-bundle.* \
+   deploy/systemd/omegahive-offsite.* ~/.config/systemd/user/
+mkdir -p ~/.config/systemd/user/omegahive-bundle.service.d
+cp deploy/systemd/omegahive-bundle.service.d/archive-sources.conf \
+   ~/.config/systemd/user/omegahive-bundle.service.d/
 install -m 755 deploy/git_bundle.sh ~/.local/bin/omegahive-git-bundle
-mkdir -p ~/omegahive-backups
+install -m 755 deploy/offsite_copy.sh ~/.local/bin/omegahive-offsite
+mkdir -p ~/omegahive-backups ~/omegahive-reviews
 systemctl --user daemon-reload
-systemctl --user enable --now omegahive-backup.timer omegahive-bundle.timer
+systemctl --user enable --now omegahive-backup.timer omegahive-bundle.timer omegahive-offsite.timer
 ```
 
 ## Restore drill

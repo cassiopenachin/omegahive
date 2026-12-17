@@ -14,7 +14,12 @@ keep="${OMEGAHIVE_BACKUP_KEEP:-14}"
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 out="/backups/omegahive-${ts}.sql"
 
-pg_dump "${DSN}" -f "${out}"
+# Written under a hidden partial name and renamed only once pg_dump succeeds, so a dump that
+# dies midway never leaves a file named like a finished one: the rotation below would count
+# it, and the off-host copy would upload it.
+part="/backups/.omegahive-${ts}.sql.partial"
+pg_dump "${DSN}" -f "${part}" || { rm -f "${part}"; exit 1; }
+mv "${part}" "${out}"
 echo "backup written: ${out}"
 
 # Rotation: keep the newest ${keep} dumps, delete the rest. Timestamped names sort
