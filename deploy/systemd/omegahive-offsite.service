@@ -1,5 +1,7 @@
 [Unit]
 Description=OmegaHive off-host copy of the daily backups
+# When timers catch up together after a night off, upload only once both backups are done.
+After=omegahive-backup.service omegahive-bundle.service
 
 [Service]
 Type=oneshot

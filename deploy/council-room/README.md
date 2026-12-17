@@ -101,7 +101,7 @@ tr '\0' '\n' < /proc/<pid>/environ | cut -d= -f1 | grep -E 'API_KEY|TOKEN|SECRET
 
 The daily `omegahive-bundle.service` (03:15) runs `~/.local/bin/omegahive-git-bundle`, installed from `deploy/git_bundle.sh`.
 
-The host-wide drop-in `deploy/systemd/omegahive-bundle.service.d/archive-sources.conf` goes in `~/.config/systemd/user/omegahive-bundle.service.d/`. Its `OMEGAHIVE_ARCHIVE_SOURCES` includes the council clone and the room config **file**, beside the other host-only state it lists. Each run then also writes `~/omegahive-backups/files-<ts>.tar.gz` (0600, keeping the same 14 as the bundles).
+The host-wide drop-in `deploy/systemd/omegahive-bundle.service.d/archive-sources.conf` goes in `~/.config/systemd/user/omegahive-bundle.service.d/`. Its `OMEGAHIVE_ARCHIVE_SOURCES` includes the council clone and the room config **file**, beside the other host-only state it lists. It replaces the earlier `council-room.conf` drop-in: delete that file if it is installed, since systemd lets the later of two drop-ins setting the same variable win, and `council-room.conf` sorts last. Each run then also writes `~/omegahive-backups/files-<ts>.tar.gz` (0600, keeping the same 14 as the bundles).
 
 `secrets.json` is deliberately not archived. After a restore, re-enter both seats' tokens with `set-slack-tokens` and generate a new gateway token. The state directory is not archived either. After a restore:
 
@@ -233,4 +233,4 @@ systemctl --user disable --now omegahive-council.service
 
 Then unmount the laptop path. Keep `$R`, the config, the clone (with its drafts) and the evidence. Do not delete channels or messages, revoke shared credentials, or reset the clone.
 
-To stop archiving the room, remove its two paths from that drop-in and run `daemon-reload`. A script with no sources behaves exactly like the previous one. The previous live copy was kept as `$R/omegahive-git-bundle.pre-m1.1`.
+To stop archiving the room, remove its two paths from that drop-in and run `daemon-reload`; the rest of the host state is still archived. The previous live copy was kept as `$R/omegahive-git-bundle.pre-m1.1`.

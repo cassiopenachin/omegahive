@@ -8,11 +8,14 @@
 # A COPY, NEVER A SYNC: a sync would mirror a wiped or damaged local directory onto the
 # remote. Here the remote only gains files, and loses one only when it is older than
 # OMEGAHIVE_OFFSITE_KEEP_DAYS (default 14) by its modification time, which rclone carries
-# over from the local file. Pruning runs only after an upload that succeeded, so a run that
-# cannot upload never shrinks the remote either.
+# over from the local file, AND this host no longer keeps it. The local rotation keeps the
+# newest 14 of each family by count, which can be older than the retention: a routes
+# snapshot changes rarely, and a dump outage stops new dumps. The remote therefore holds
+# everything the host holds, plus anything younger than the retention. Pruning runs only
+# after an upload that succeeded, so a run that cannot upload never shrinks the remote.
 #
 # Only finished backups go: the hidden .partial files a run in progress writes match none
-# of the includes.
+# of the includes, and a file modified in the last 10 minutes waits for the next run.
 #
 # Installed to ~/.local/bin/omegahive-offsite; omegahive-offsite.timer runs it at 03:45.
 # Credentials are rclone's own (its config file); none pass through here.
@@ -27,12 +30,18 @@ if [ -z "${remote}" ]; then
     exit 1
 fi
 case "${days}" in
-    ''|*[!0-9]*|0) echo "OMEGAHIVE_OFFSITE_KEEP_DAYS must be a whole number of days above 0, not '${days}'" >&2
+    ''|*[!0-9]*|0*) echo "OMEGAHIVE_OFFSITE_KEEP_DAYS must be a whole number of days above 0, not '${days}'" >&2
                     exit 1 ;;
 esac
 
-rclone copy "${dir}" "${remote}" \
+rclone copy "${dir}" "${remote}" --min-age 10m \
     --include "omegahive-*.sql" --include "hive-workspace-*.bundle" \
     --include "files-*.tar.gz" --include "routes-*.json"
-rclone delete "${remote}" --min-age "${days}d"
-echo "copied ${dir} to ${remote}; remote files older than ${days} days removed"
+
+kept=$(mktemp)
+trap 'rm -f "${kept}"' EXIT
+for f in "${dir}"/*; do
+    [ -f "${f}" ] && basename "${f}"
+done > "${kept}"
+rclone delete "${remote}" --min-age "${days}d" --exclude-from "${kept}"
+echo "copied ${dir} to ${remote}; remote files older than ${days} days and no longer kept here removed"

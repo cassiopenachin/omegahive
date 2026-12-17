@@ -22,6 +22,8 @@ def _run(tmp_path: Path, *, fail_copy: bool = False, remote: str | None = "drive
     (bindir / "rclone").write_text(
         "#!/bin/sh\n"
         f'printf "%s\\n" "$*" >> "{log}"\n'
+        'prev=""; for a in "$@"; do [ "$prev" = --exclude-from ] && '
+        f'cp "$a" "{tmp_path}/excluded"; prev="$a"; done\n'
         + ('[ "$1" = copy ] && exit 5\n' if fail_copy else "")
         + "exit 0\n")
     (bindir / "rclone").chmod(0o755)
@@ -46,6 +48,26 @@ def test_it_copies_then_prunes_the_remote_by_age(tmp_path):
     copy, delete = calls
     assert f"{tmp_path}/backups drive:hive" in copy
     assert delete.startswith("delete drive:hive ") and "--min-age 14d" in delete
+
+
+def test_the_remote_never_loses_a_file_the_host_still_keeps(tmp_path):
+    """Local rotation keeps the newest 14 by COUNT; the remote prunes by AGE. A routes
+    snapshot changes rarely, and a dump outage stops new dumps, so the files the host still
+    keeps can be older than the retention. They are excluded from the remote prune."""
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    for name in ("routes-20260101T000000Z.json", "omegahive-20260101T000000Z.sql"):
+        (backups / name).write_text("x")
+    _, calls = _run(tmp_path)
+    delete = calls[1]
+    assert "--exclude-from" in delete
+    log = (tmp_path / "excluded").read_text().split()
+    assert sorted(log) == ["omegahive-20260101T000000Z.sql", "routes-20260101T000000Z.json"]
+
+
+def test_a_backup_still_being_written_is_not_uploaded(tmp_path):
+    _, calls = _run(tmp_path)
+    assert "--min-age 10m" in calls[0]
 
 
 def test_it_never_mirrors_or_purges(tmp_path):
@@ -81,7 +103,7 @@ def test_no_remote_is_a_loud_failure_not_a_silent_skip(tmp_path):
 
 
 def test_a_nonsense_retention_is_refused_before_any_call(tmp_path):
-    for bad in ("0", "abc", "-3", ""):
+    for bad in ("0", "00", "000", "abc", "-3", ""):
         out, calls = _run(tmp_path, days=bad)
         assert out.returncode != 0 and calls == [], bad
 
@@ -98,3 +120,10 @@ def test_the_unit_runs_after_both_backups():
     assert "OMEGAHIVE_OFFSITE_REMOTE=gdrive:omegahive-backups" in unit
     assert "OMEGAHIVE_OFFSITE_KEEP_DAYS=14" in unit
     assert "OnCalendar=*-*-* 03:45:00" in timer
+    assert "After=omegahive-backup.service omegahive-bundle.service" in unit
+
+
+def test_a_failed_dump_never_leaves_a_file_named_like_a_finished_one():
+    body = (REPO / "scripts" / "pg_backup.sh").read_text()
+    assert 'pg_dump "${DSN}" -f "${part}"' in body
+    assert 'mv "${part}" "${out}"' in body
