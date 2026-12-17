@@ -30,4 +30,42 @@ if [ -z "$real" ]; then
   echo "sbx (hive wrapper): no sbx on PATH besides this wrapper" >&2
   exit 127
 fi
+
+# The daemon sbx talks to must be the sbx-daemon unit's. `sbx logout` stops the daemon, which
+# exits 0, so the unit's Restart=on-failure leaves it down; the next sbx command then starts
+# a daemon of its own that systemd does not supervise (2026-12-16). So when the unit is
+# installed and stopped, and no daemon runs, the wrapper starts the unit and waits for its
+# daemon. It never stops a daemon, because that may end the sandboxes it runs, and it leaves
+# a failed unit down and visible, as the unit intends. `sbx daemon ...` passes straight
+# through, so stopping the daemon does not first start it. A host without the unit, or
+# without a user manager, runs sbx exactly as before.
+daemon_up() { "$real" daemon status 2>/dev/null | grep -q '^Status: running'; }
+supervise() {
+  [ "${1-}" = daemon ] && return 0
+  state=$(systemctl --user show -p LoadState -p ActiveState sbx-daemon 2>/dev/null) || return 0
+  case "$state" in *LoadState=loaded*) ;; *) return 0 ;; esac
+  case "$state" in
+    *ActiveState=active*) return 0 ;;
+    *ActiveState=failed*)
+      echo "sbx (hive wrapper): the sbx-daemon unit has failed; see 'journalctl --user -u sbx-daemon'" >&2
+      return 0 ;;
+    *ActiveState=inactive*)
+      if daemon_up; then
+        echo "sbx (hive wrapper): an sbx daemon runs outside the sbx-daemon unit, so nothing restarts it if it ends." >&2
+        echo "  With no sandboxed worker running: $real daemon stop; systemctl --user start sbx-daemon" >&2
+        return 0
+      fi
+      systemctl --user start sbx-daemon 2>/dev/null || true ;;
+  esac
+  # Started above, or already activating: wait for the daemon to answer.
+  n=0
+  while [ "$n" -lt "${HIVE_SBX_DAEMON_WAIT:-15}" ]; do
+    daemon_up && return 0
+    sleep 1
+    n=$((n + 1))
+  done
+  echo "sbx (hive wrapper): the sbx-daemon unit did not bring up a daemon; see 'journalctl --user -u sbx-daemon'" >&2
+}
+supervise "$@"
+
 exec "$real" "$@"
