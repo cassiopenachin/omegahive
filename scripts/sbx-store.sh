@@ -21,15 +21,14 @@ sbx_use_wrapper() {
   case ":$PATH:" in *":$HIVE_SBX_BIN:"*) ;; *) PATH="$HIVE_SBX_BIN:$PATH" ;; esac
 }
 
-# Prints the real sbx: the first on PATH that is not the wrapper under any name or link
-# (the operator links it as ~/.local/bin/sbx). Fails, printing nothing, when there is none.
+# Prints the real sbx: the first on PATH that is not a copy of the wrapper, known by its
+# line-2 marker under any path, name or link. Fails, printing nothing, when there is none.
 sbx_real_path() {
-  local dir wrapper
-  wrapper=$(readlink -f "$HIVE_SBX_WRAPPER")
+  local dir
   local IFS=:
   for dir in $PATH; do
     [ -n "$dir" ] && [ -x "$dir/sbx" ] || continue
-    [ "$(readlink -f "$dir/sbx")" = "$wrapper" ] && continue
+    head -c 64 "$dir/sbx" 2>/dev/null | grep -qx '# hive-sbx-wrapper' && continue
     printf '%s\n' "$dir/sbx"
     return 0
   done
