@@ -1,4 +1,5 @@
 #!/bin/sh
+# hive-sbx-wrapper
 # sbx, with the session bus hidden, so it keeps its credentials in its own file store and
 # never in the login keyring (deploy/systemd/README-sbx.md, section 2).
 #
@@ -10,14 +11,16 @@
 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 export DBUS_SESSION_BUS_ADDRESS
 
-# The real sbx is the first one on PATH that is not this file, under any name or link.
-self=$(readlink -f "$0")
+# The real sbx is the first one on PATH that is not a copy of this wrapper. A copy is known
+# by the marker on line 2, not by its path: another checkout (a worktree, a test rig) holds
+# the same wrapper at a different path, and two copies that each took the other for the real
+# sbx would exec each other forever.
 real=""
 old_ifs=$IFS
 IFS=:
 for dir in $PATH; do
   [ -n "$dir" ] && [ -x "$dir/sbx" ] || continue
-  [ "$(readlink -f "$dir/sbx")" = "$self" ] && continue
+  head -c 64 "$dir/sbx" 2>/dev/null | grep -qx '# hive-sbx-wrapper' && continue
   real="$dir/sbx"
   break
 done
