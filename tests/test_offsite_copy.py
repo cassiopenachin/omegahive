@@ -7,7 +7,6 @@ remote files go by age only, after an upload that succeeded.
 """
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -23,7 +22,7 @@ def _run(tmp_path: Path, *, fail_copy: bool = False, remote: str | None = "drive
     (bindir / "rclone").write_text(
         "#!/bin/sh\n"
         f'printf "%s\\n" "$*" >> "{log}"\n'
-        + (f'[ "$1" = copy ] && exit 5\n' if fail_copy else "")
+        + ('[ "$1" = copy ] && exit 5\n' if fail_copy else "")
         + "exit 0\n")
     (bindir / "rclone").chmod(0o755)
     backups = tmp_path / "backups"
