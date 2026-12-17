@@ -18,61 +18,72 @@ loginctl enable-linger "$USER"          # once per host
 when the last session closes, which on a box reached only over SSH means the sandboxed
 routes work while you are logged in and not otherwise.
 
-## 2. The Docker Hub credential, and the keyring that can hijack it
+## 2. Credentials stay in sbx's file store, never in the login keyring
 
-`sbx` stores its Docker Hub session through the OS Secret Service **when it detects one**.
-When it detects none it falls back to a file, protected by permissions rather than a
-password, and says so:
+sbx keeps its Docker Hub session and its secrets (such as the `github` token its credential
+proxy gives a VM) in the OS Secret Service **whenever it can reach a session bus**, and in
+its own file store under `~/.config/com.docker.sandboxes/` otherwise. That file store is
+protected by permissions (0700 directories, 0600 files) rather than a password; sbx says so
+when it saves there:
 
 ```
 No keychain detected - this secret will be stored on disk, protected by file permissions
 ```
 
-That fallback is what a headless host wants, and the trap is that a keyring can appear and
-take precedence at any moment. `gnome-keyring-daemon` is D-Bus-activatable: any process
-that asks for a secret starts it, and it then stays resident under `systemd --user`. Once
-it is up, sbx detects a keychain — and on a headless host that keyring's `login`
-collection is locked, with nothing to unlock it. Then:
+The keyring is the wrong store for an unattended runtime on a host reached over SSH. Over
+SSH with key authentication nothing unlocks the login keyring, and `gnome-keyring-daemon`
+is D-Bus-activatable: whenever it restarts (a crash, a reboot, a process asking for a
+secret), it comes back locked. sbx then asks it, gets an unlock prompt nobody can answer,
+and **hangs**: the daemon logs `could not acquire docker hub refresh lock` every few
+minutes, and every `sbx` call, including `sbx ls`, waits. This cost outages on 2026-09-08
+and 2026-12-14. A host whose processes split between the two stores fails differently:
+`sbx login` saves to one, the daemon reads the other, and every `sbx create` gets a 401
+(2026-12-02).
 
-- `sbx login` completes the browser step and fails at **saving** the credential;
-- nothing lands on disk, so nothing can be refreshed later;
-- every subsequent `sbx` call tries the refresh, takes a cross-process lock and never
-  releases it — `could not acquire docker hub refresh lock` on *every* command, including
-  ones needing no authentication;
-- and because a resident daemon offers a prompt nobody can answer, calls **hang** rather
-  than erroring. With no daemon resident the same locked write fails immediately instead.
+So **no sbx process sees a session bus**. The desktop, if the host has one, keeps its
+keyring for everything else; only sbx is kept away from it.
 
-This cost a full outage on 2026-09-08: all five sandboxed routes unlaunchable, with the
-CLI wedged rather than complaining. The recovery was to stop the resident daemon and log
-in again, at which point sbx found no keychain and wrote the credential to disk.
+- The daemon's unit sets `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`. A path that does
+  not exist, not an empty value: with none set, the D-Bus library falls back to
+  `$XDG_RUNTIME_DIR/bus` and finds the keyring anyway.
+- `scripts/bin/sbx` sets the same value and runs the real sbx. `hive-common.sh` and
+  `deploy_checks.sh` put its directory first on PATH, and a sandboxed worker's tmux window
+  runs it by absolute path, because the tmux server's PATH holds neither the scripts nor
+  `~/bin`.
+- `hive-launch` refuses a sandboxed route, and deploy check 9 fails, while any running sbx
+  process can see the bus (`sbx_unhidden_pids` in `scripts/sbx-store.sh`).
 
-Diagnose the keyring directly:
+Run sbx by hand only through the wrapper. Link it once:
 
 ```
-printf x | timeout 10 secret-tool store --label=probe probe probe; echo "exit=$?"
-# exit 0 -> usable      exit 1 -> locked, failing fast      exit 124 -> locked, hanging
-pgrep -a gnome-keyring    # resident? then sbx will prefer it over the file
+ln -sf "$PWD/scripts/bin/sbx" ~/.local/bin/sbx
 ```
 
-**Operationally:** a host has two stable choices.
+The credential at rest is as safe as the file permissions: readable by the user's own
+processes (including host-route workers, which read the whole filesystem), not by a
+sandbox, which mounts only its task's directories.
 
-- **File credential:** keep `gnome-keyring-daemon` from running at all. This only holds on
-  a host where nothing else asks for a secret, because D-Bus activation restarts the
-  daemon, locked, on the first request.
-- **Unlocked keyring:** unlock the login keyring after each boot. This is the choice on a
-  host whose other tools (gh, Chrome) keep secrets there.
+### Moving a host onto the file store
 
-Over SSH, unlocking means replacing the locked daemon rather than asking it. `--unlock`
-alone leaves the locked daemon in charge of the bus, and `--replace` needs
-`GNOME_KEYRING_CONTROL`, which an SSH shell lacks. `sbx_keyring_fix_text` in
-`scripts/sbx-keyring.sh` prints the procedure, and both `hive-launch` and
-`deploy_checks.sh` check 9 show it when they find the keyring locked.
+Once per host, with no sandboxed worker running:
 
-**sbx-daemon picks its store when it starts.** A daemon that started before the keyring
-existed keeps the file store, while the CLI saves to the keyring, and every `sbx create`
-then gets a 401 from the daemon. After any change of store, restart it with
-`systemctl --user restart sbx-daemon`. `hive-launch` and check 9 warn when sbx-daemon is
-older than the process serving the keyring. They only warn, because a keyring restarted
-while sbx-daemon already used it looks the same.
+1. Sign out through the **real** bus, so that a caller the change missed fails as "not
+   authenticated" rather than half-working on the old session: `timeout 60 /usr/bin/sbx logout`.
+   It also stops every running sandbox. On a host whose login keyring is locked, this
+   times out on the unlock prompt; go on regardless, since a caller the change missed
+   then hangs on the same prompt and the store check names it.
+2. Install the unit and restart the daemon:
+   ```
+   cp deploy/systemd/sbx-daemon.service ~/.config/systemd/user/
+   systemctl --user daemon-reload && systemctl --user restart sbx-daemon
+   ```
+3. Link the wrapper (above), then sign in through it: `sbx login`. It must print the
+   `No keychain detected` line; if it does not, the bus is not hidden, so stop and find out
+   why.
+4. Put the secrets back, through the wrapper: `sbx secret set github --command 'gh auth
+   token'`, then check `sbx secret ls` lists `github`.
+5. `scripts/deploy_checks.sh` check 9 passes, `journalctl --user -u sbx-daemon` shows no
+   refresh-lock warnings, and one sandboxed launch builds its VM.
 
-Record the choice in this host's row in `docs/deployments/`.
+Repeat the check after every sbx upgrade: the mechanism relies on sbx treating an
+unreachable bus as "no keychain", which a new release could change.

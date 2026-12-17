@@ -11,6 +11,12 @@ Type=simple
 ExecStart=/usr/bin/sbx daemon start
 Restart=on-failure
 RestartSec=5s
+# No session bus, so the daemon keeps its credentials in sbx's own file store and never in
+# the login keyring, which over SSH is locked after any restart of gnome-keyring and leaves
+# sbx waiting on a prompt nobody can answer (README-sbx.md, section 2). A path that does not
+# exist rather than no value: with none, the D-Bus library falls back to the runtime dir's
+# bus and finds the keyring anyway. scripts/bin/sbx gives every CLI call the same value.
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
 
 # WHY THIS UNIT EXISTS. Until 2026-09-08 nothing supervised this: the daemon was a bare
 # `sbx daemon start` someone ran by hand on 2026-08-24, and it held the Docker Hub session

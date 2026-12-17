@@ -1,0 +1,30 @@
+#!/bin/sh
+# sbx, with the session bus hidden, so it keeps its credentials in its own file store and
+# never in the login keyring (deploy/systemd/README-sbx.md, section 2).
+#
+# Every sbx call the hive makes comes through here: hive-common.sh and deploy_checks.sh
+# put this directory first on PATH, and a sandboxed worker's window runs this file by its
+# absolute path. The operator links it as ~/.local/bin/sbx. The daemon's unit sets the same
+# value. A path that does not exist, rather than an unset variable: with none set, the
+# D-Bus library falls back to $XDG_RUNTIME_DIR/bus and finds the keyring anyway.
+DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+export DBUS_SESSION_BUS_ADDRESS
+
+# The real sbx is the first one on PATH that is not this file, under any name or link.
+self=$(readlink -f "$0")
+real=""
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+  [ -n "$dir" ] && [ -x "$dir/sbx" ] || continue
+  [ "$(readlink -f "$dir/sbx")" = "$self" ] && continue
+  real="$dir/sbx"
+  break
+done
+IFS=$old_ifs
+
+if [ -z "$real" ]; then
+  echo "sbx (hive wrapper): no sbx on PATH besides this wrapper" >&2
+  exit 127
+fi
+exec "$real" "$@"

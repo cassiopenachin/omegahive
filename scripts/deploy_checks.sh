@@ -66,10 +66,12 @@ export OMEGAHIVE_RUN_ID="$RUN"
 PASS=0; FAIL=0
 ok()  { echo "[PASS] $1"; PASS=$((PASS+1)); }
 bad() { echo "[FAIL] $1"; FAIL=$((FAIL+1)); }
-# Keyring recovery text and the sbx-daemon age hint (check 9). The small file, not
-# hive-common.sh, which would also load the deployment policy.
-# shellcheck source=scripts/sbx-keyring.sh
-source scripts/sbx-keyring.sh
+# sbx's file-store check and its fix text (check 9). The small file, not hive-common.sh,
+# which would also load the deployment policy. Every sbx call below goes through the
+# hive's wrapper, which hides the session bus, as hive-common.sh arranges for the others.
+# shellcheck source=scripts/sbx-store.sh
+source scripts/sbx-store.sh
+sbx_use_wrapper
 
 # --- this run's own spine ---------------------------------------------------
 # `scratch_db.py new` creates the database and prints "<name> <DSN>" — both, so nothing here
@@ -345,7 +347,7 @@ fi
 #
 # SKIP, not FAIL, where sbx is absent: a host that configures no sandboxed route does not
 # need it, and this script runs on more than one host.
-if ! command -v sbx >/dev/null 2>&1; then
+if ! sbx_real_path >/dev/null; then
   echo "[SKIP] 9. sandbox runtime: no sbx on PATH — this host runs no sandboxed route."
 elif [ ! -f "$CATALOG" ] || ! grep -q '"executable": *"sbx"' "$CATALOG" 2>/dev/null; then
   echo "[SKIP] 9. sandbox runtime: no route in $CATALOG runs under sbx."
@@ -354,39 +356,22 @@ elif ! SBX_OUT=$(timeout 30 sbx ls 2>&1); then
   printf '%s\n' "$SBX_OUT" | sed 's/^/       /'
   if [ "$SBX_RC" -eq 124 ]; then
     bad "9. sandbox runtime: 'sbx ls' TIMED OUT after 30s. Every sandboxed route is
-       unlaunchable. A hang here has meant a credential store waiting on an unlock prompt
-       that nothing can answer — check whether gnome-keyring-daemon is resident, and see
-       the sandbox-runtime notes in OPS.md."
+       unlaunchable. 'journalctl --user -u sbx-daemon' shows what the daemon is waiting on;
+       'could not acquire docker hub refresh lock' has meant an sbx process reaching a
+       locked login keyring (deploy/systemd/README-sbx.md, section 2)."
   else
     bad "9. sandbox runtime: 'sbx ls' failed (above). Every sandboxed route is unlaunchable
        until it does not. If it says 'Not authenticated to Docker', run 'sbx login'."
   fi
-# `sbx ls` passing is NOT enough, and assuming it was cost a launch on 2026-09-10. It answers
-# from local state and exits 0 with the login keyring resident and locked, while `sbx create`
-# fails at Docker Hub registry auth — sbx prefers a keychain when it detects one, and a locked
-# one answers with a prompt nothing here can dismiss. So the store is asked directly.
-#
-# Residency before the bus query, always: reading the property ACTIVATES the daemon, so the
-# other order would create the fault. With no daemon resident sbx uses its file credential.
-elif command -v pgrep >/dev/null 2>&1 && command -v busctl >/dev/null 2>&1 \
-     && pgrep -u "$(id -un)" -f gnome-keyring-daemon >/dev/null 2>&1 \
-     && [ "$(timeout 10 busctl --user get-property org.freedesktop.secrets \
-              /org/freedesktop/secrets/collection/login \
-              org.freedesktop.Secret.Collection Locked 2>/dev/null)" = "b true" ]; then
-  bad "9. sandbox runtime: 'sbx ls' answers, but the login keyring is resident and LOCKED.
-       'sbx create' will fail at Docker Hub registry auth, so every sandboxed route is
-       unlaunchable while this holds.
-$(sbx_keyring_fix_text)"
-# The keyring is fine but sbx-daemon predates it: the daemon may keep the file credential
-# store it chose at start while the CLI saves to the keyring, and 'sbx create' then gets a
-# 401 (2026-12-02). A hint, not proof (see sbx-keyring.sh), so WARN rather than FAIL.
-elif sbx_daemon_predates_keyring; then
-  echo "[WARN] 9. sandbox runtime: sbx answers, but sbx-daemon started before the login keyring
-       now resident, so it may still use the credential store it chose before that keyring
-       existed. If 'sbx create' fails with a 401:
-$(sbx_daemon_restart_text)"
+# `sbx ls` passing is NOT enough: it answers from local state (2026-09-10). What also has to
+# hold is that no sbx process can reach the login keyring, or one of them may wait on its
+# unlock prompt or read a different store from the rest.
+elif SBX_UNHIDDEN=$(sbx_unhidden_pids) && [ -n "$SBX_UNHIDDEN" ]; then
+  bad "9. sandbox runtime: 'sbx ls' answers, but these sbx processes can reach the session bus,
+       so they may use the login keyring instead of sbx's file store: $(echo $SBX_UNHIDDEN)
+$(sbx_file_store_fix_text)"
 else
-  ok "9. sandbox runtime: sbx answers, is authenticated, and no locked keyring shadows it"
+  ok "9. sandbox runtime: sbx answers, and every sbx process is on its file store"
 fi
 
 # --- 10. the installed systemd units still say what the repository says ---------------

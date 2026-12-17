@@ -221,7 +221,7 @@ for root in "$WORK_ROOT"/sess-*/; do
   [ -d "$root/run/reviews" ] && echo "          reviews archived -> $dest"
 
   sandbox="hive-${task//_/-}"
-  if command -v sbx >/dev/null 2>&1 && sbx ls 2>/dev/null | awk 'NR>1 {print $1}' | grep -qxF "$sandbox"; then
+  if sbx_real_path >/dev/null && sbx ls 2>/dev/null | awk 'NR>1 {print $1}' | grep -qxF "$sandbox"; then
     sbx rm --force "$sandbox" >/dev/null 2>&1 \
       && echo "          sandbox $sandbox removed" \
       || echo "          WARNING could not remove sandbox $sandbox" >&2
