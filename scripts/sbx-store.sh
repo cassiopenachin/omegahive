@@ -50,6 +50,20 @@ sbx_unhidden_pids() {
   done
 }
 
+# Succeeds when an sbx daemon is running while the sbx-daemon unit is installed and stopped
+# or failed: a daemon that sbx started on its own, which nothing restarts if it ends. A unit
+# in transition (activating, deactivating, restarting) may still own the daemon that
+# answers, so it does not count. Asks the real sbx, not the wrapper, which would start the
+# unit. Fails on a host without the unit.
+sbx_daemon_outside_unit() {
+  local state real
+  state=$(systemctl --user show -p LoadState -p ActiveState sbx-daemon 2>/dev/null) || return 1
+  case "$state" in *LoadState=loaded*) ;; *) return 1 ;; esac
+  case "$state" in *ActiveState=inactive*|*ActiveState=failed*) ;; *) return 1 ;; esac
+  real=$(sbx_real_path) || return 1
+  "$real" daemon status 2>/dev/null | grep -q '^Status: running'
+}
+
 sbx_file_store_fix_text() {
   cat <<FIX
   Put every sbx process on its file store:

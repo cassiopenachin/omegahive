@@ -370,6 +370,15 @@ elif SBX_UNHIDDEN=$(sbx_unhidden_pids) && [ -n "$SBX_UNHIDDEN" ]; then
   bad "9. sandbox runtime: 'sbx ls' answers, but these sbx processes can reach the session bus,
        so they may use the login keyring instead of sbx's file store: $(echo $SBX_UNHIDDEN)
 $(sbx_file_store_fix_text)"
+# A daemon that sbx started on its own, after `sbx logout` stopped the unit's, answers like
+# any other, but nothing restarts it if it ends (2026-12-16). The wrapper starts the unit
+# when no daemon runs, so the `sbx ls` above may itself have started it: the check reports
+# the deployment as it is meant to run. A daemon that already runs outside the unit is for
+# the operator to hand over.
+elif sbx_daemon_outside_unit; then
+  bad "9. sandbox runtime: sbx answers, but its daemon runs outside the sbx-daemon unit, so
+       nothing restarts it if it ends. With no sandboxed worker running ('sbx ls'):
+         $(sbx_real_path) daemon stop; systemctl --user start sbx-daemon"
 else
   ok "9. sandbox runtime: sbx answers, and every sbx process is on its file store"
 fi
